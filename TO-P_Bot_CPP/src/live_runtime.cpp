@@ -255,6 +255,18 @@ int run_live_bot(const LiveConfig& config) {
     std::uint64_t last_preview_warning_version = 0;
 
     while (true) {
+        modules.heartbeat();
+        if (running && modules.lifecycle_recovery_required()) {
+            modules.release_all();
+            running = false;
+            recovery_latched = true;
+            preview_scanner.stop();
+            const GameState snapshot = manager ? manager->state() : GameState{};
+            diagnostics.event("lifecycle_watchdog_recovery", snapshot,
+                "Host heartbeat expired; lifecycle supervisor cancelled further execution");
+            std::cout << "Lifecycle watchdog tripped; input cancelled and recovery latched.\n";
+        }
+
         // Drain native input events before handling hotkeys. The Host remains responsive
         // while the Input DLL owns the actual press/hold/release timing.
         if (pending_lock_plan) {
@@ -274,12 +286,14 @@ int run_live_bot(const LiveConfig& config) {
                     modules.release_all();
                     running = false;
                     recovery_latched = true;
+                    (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
                 } else if (!manager->commit_lock(*pending_lock_plan, &error)) {
                     diagnostics.event("predicted_commit_rejected", manager->state(), error);
                     std::cout << "Predicted lock commit rejected: " << error << "; paused.\n";
                     modules.release_all();
                     running = false;
                     recovery_latched = true;
+                    (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
                 } else {
                     ++pieces_played;
                     const auto& transition = pending_lock_plan->predicted_transition;
@@ -300,6 +314,7 @@ int run_live_bot(const LiveConfig& config) {
                         std::cout << "Internal model handoff mismatch; stopping before the next piece.\n";
                         running = false;
                         recovery_latched = true;
+                        (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
                         modules.release_all();
                     }
 
@@ -342,14 +357,17 @@ int run_live_bot(const LiveConfig& config) {
                 modules.release_all();
                 running = false;
                 recovery_latched = true;
+                (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
                 preplan_valid = false;
             }
         }
 
         if (key_pressed_edge(kVkF10, previous_f10)) {
             std::cout << "Exit requested.\n";
+            (void)modules.lifecycle_signal(LifecycleSignal::BeginShutdown);
             modules.release_all();
             preview_scanner.stop();
+            (void)modules.lifecycle_signal(LifecycleSignal::FinishShutdown);
             return 0;
         }
 
@@ -364,8 +382,10 @@ int run_live_bot(const LiveConfig& config) {
                 if (pending_lock_plan) {
                     modules.release_all();
                     recovery_latched = true;
+                    (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
                     std::cout << "Pause requested during an active motor sequence; recovery is latched.\n";
                 } else {
+                    (void)modules.lifecycle_signal(LifecycleSignal::Pause);
                     std::cout << ">> PAUSED\n";
                 }
                 running = false;
@@ -377,6 +397,10 @@ int run_live_bot(const LiveConfig& config) {
             } else if (!capture.bring_to_front(&error)) {
                 std::cout << "Cannot start: " << error << "\n";
             } else {
+                if (!modules.lifecycle_signal(LifecycleSignal::Start, &error)) {
+                    std::cout << "Lifecycle start rejected: " << error << "\n";
+                    continue;
+                }
                 running = true;
                 preview_scanner.start(config.window_title_token);
                 std::cout << ">> RUN\n";
@@ -392,7 +416,8 @@ int run_live_bot(const LiveConfig& config) {
             std::cout << "Game window lost foreground; input cancelled and state recovery latched.\n";
             modules.release_all();
             running = false;
-            if (pending_lock_plan) recovery_latched = true;
+            recovery_latched = true;
+            (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
             preview_scanner.stop();
             continue;
         }
@@ -493,6 +518,7 @@ int run_live_bot(const LiveConfig& config) {
             std::cout << "No legal placement for current state; paused.\n";
             running = false;
             recovery_latched = true;
+            (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
             preview_scanner.stop();
             continue;
         }
@@ -520,6 +546,7 @@ int run_live_bot(const LiveConfig& config) {
             std::cout << "No verified route from the model spawn state; paused.\n";
             running = false;
             recovery_latched = true;
+            (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
             preplan_valid = false;
             preview_scanner.stop();
             continue;
