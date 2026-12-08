@@ -35,6 +35,7 @@ struct NativeModuleRuntime::Impl {
     HMODULE input_dll{nullptr};
     HMODULE movement_dll{nullptr};
     HMODULE reflex_dll{nullptr};
+    HMODULE lifecycle_dll{nullptr};
 
     using InputVersionFn = std::uint32_t (*)();
     using InputCreateFn = TopbotInput* (*)(const TopbotInputConfig*);
@@ -57,6 +58,12 @@ struct NativeModuleRuntime::Impl {
     using ReflexConsumeFn = std::int32_t (*)(TopbotReflex*, const TopbotInputEvent*);
     using ReflexTickFn = std::uint32_t (*)(TopbotReflex*, std::uint64_t);
     using ReflexStateFn = std::uint32_t (*)(const TopbotReflex*);
+    using LifecycleVersionFn = std::uint32_t (*)();
+    using LifecycleCreateFn = TopbotLifecycle* (*)(std::uint32_t);
+    using LifecycleDestroyFn = void (*)(TopbotLifecycle*);
+    using LifecycleTransitionFn = std::int32_t (*)(TopbotLifecycle*, std::uint32_t);
+    using LifecycleHeartbeatFn = void (*)(TopbotLifecycle*);
+    using LifecycleStateFn = std::uint32_t (*)(TopbotLifecycle*);
 
     InputDestroyFn input_destroy{nullptr};
     InputSubmitFn input_submit{nullptr};
@@ -69,9 +76,14 @@ struct NativeModuleRuntime::Impl {
     ReflexConsumeFn reflex_consume{nullptr};
     ReflexTickFn reflex_tick{nullptr};
     ReflexStateFn reflex_state{nullptr};
+    LifecycleDestroyFn lifecycle_destroy{nullptr};
+    LifecycleTransitionFn lifecycle_transition{nullptr};
+    LifecycleHeartbeatFn lifecycle_heartbeat{nullptr};
+    LifecycleStateFn lifecycle_state{nullptr};
 
     TopbotInput* input{nullptr};
     TopbotReflex* reflex{nullptr};
+    TopbotLifecycle* lifecycle{nullptr};
 
     template <typename T>
     bool symbol(HMODULE module, const char* name, T& output, std::string* error) {
@@ -83,14 +95,26 @@ struct NativeModuleRuntime::Impl {
 
     void unload() noexcept {
         if (input && input_release) input_release(input);
+        if (lifecycle && lifecycle_state && lifecycle_transition) {
+            const auto state_now = lifecycle_state(lifecycle);
+            if (state_now != TOPBOT_LIFECYCLE_STOPPING &&
+                state_now != TOPBOT_LIFECYCLE_STOPPED) {
+                (void)lifecycle_transition(lifecycle, TOPBOT_LIFECYCLE_BEGIN_SHUTDOWN);
+            }
+            if (lifecycle_state(lifecycle) == TOPBOT_LIFECYCLE_STOPPING)
+                (void)lifecycle_transition(lifecycle, TOPBOT_LIFECYCLE_FINISH_SHUTDOWN);
+        }
         if (reflex && reflex_destroy) reflex_destroy(reflex);
         reflex = nullptr;
         if (input && input_destroy) input_destroy(input);
         input = nullptr;
+        if (lifecycle && lifecycle_destroy) lifecycle_destroy(lifecycle);
+        lifecycle = nullptr;
+        if (lifecycle_dll) FreeLibrary(lifecycle_dll);
         if (reflex_dll) FreeLibrary(reflex_dll);
         if (movement_dll) FreeLibrary(movement_dll);
         if (input_dll) FreeLibrary(input_dll);
-        reflex_dll = movement_dll = input_dll = nullptr;
+        lifecycle_dll = reflex_dll = movement_dll = input_dll = nullptr;
         last_state = ModuleExecutionState::Idle;
         command_id = 0;
     }
@@ -128,6 +152,7 @@ bool NativeModuleRuntime::load(void* target_window, std::string* error) {
     const auto input_path = directory / L"TopBot.Input.dll";
     const auto movement_path = directory / L"TopBot.Movement.dll";
     const auto reflex_path = directory / L"TopBot.Reflex.dll";
+    const auto lifecycle_path = directory / L"TopBot.Lifecycle.dll";
 
     impl_->input_dll = LoadLibraryW(input_path.c_str());
     if (!impl_->input_dll) {
@@ -147,12 +172,20 @@ bool NativeModuleRuntime::load(void* target_window, std::string* error) {
         impl_->unload();
         return false;
     }
+    impl_->lifecycle_dll = LoadLibraryW(lifecycle_path.c_str());
+    if (!impl_->lifecycle_dll) {
+        if (error) *error = "Cannot load TopBot.Lifecycle.dll from the executable directory.";
+        impl_->unload();
+        return false;
+    }
 
     Impl::InputVersionFn input_version{};
     Impl::InputCreateFn input_create{};
     Impl::MovementVersionFn movement_version{};
     Impl::ReflexVersionFn reflex_version{};
     Impl::ReflexCreateFn reflex_create{};
+    Impl::LifecycleVersionFn lifecycle_version{};
+    Impl::LifecycleCreateFn lifecycle_create{};
     if (!impl_->symbol(impl_->input_dll, "topbot_input_abi_version", input_version, error) ||
         !impl_->symbol(impl_->input_dll, "topbot_input_create", input_create, error) ||
         !impl_->symbol(impl_->input_dll, "topbot_input_destroy", impl_->input_destroy, error) ||
@@ -168,13 +201,20 @@ bool NativeModuleRuntime::load(void* target_window, std::string* error) {
         !impl_->symbol(impl_->reflex_dll, "topbot_reflex_begin", impl_->reflex_begin, error) ||
         !impl_->symbol(impl_->reflex_dll, "topbot_reflex_consume_input_event", impl_->reflex_consume, error) ||
         !impl_->symbol(impl_->reflex_dll, "topbot_reflex_tick", impl_->reflex_tick, error) ||
-        !impl_->symbol(impl_->reflex_dll, "topbot_reflex_state", impl_->reflex_state, error)) {
+        !impl_->symbol(impl_->reflex_dll, "topbot_reflex_state", impl_->reflex_state, error) ||
+        !impl_->symbol(impl_->lifecycle_dll, "topbot_lifecycle_abi_version", lifecycle_version, error) ||
+        !impl_->symbol(impl_->lifecycle_dll, "topbot_lifecycle_create", lifecycle_create, error) ||
+        !impl_->symbol(impl_->lifecycle_dll, "topbot_lifecycle_destroy", impl_->lifecycle_destroy, error) ||
+        !impl_->symbol(impl_->lifecycle_dll, "topbot_lifecycle_transition", impl_->lifecycle_transition, error) ||
+        !impl_->symbol(impl_->lifecycle_dll, "topbot_lifecycle_heartbeat", impl_->lifecycle_heartbeat, error) ||
+        !impl_->symbol(impl_->lifecycle_dll, "topbot_lifecycle_state", impl_->lifecycle_state, error)) {
         impl_->unload();
         return false;
     }
     if (input_version() != TOPBOT_MODULE_ABI_VERSION ||
         movement_version() != TOPBOT_MODULE_ABI_VERSION ||
-        reflex_version() != TOPBOT_MODULE_ABI_VERSION) {
+        reflex_version() != TOPBOT_MODULE_ABI_VERSION ||
+        lifecycle_version() != TOPBOT_MODULE_ABI_VERSION) {
         if (error) *error = "Native module ABI version mismatch.";
         impl_->unload();
         return false;
@@ -186,8 +226,14 @@ bool NativeModuleRuntime::load(void* target_window, std::string* error) {
     config.require_foreground = 1;
     impl_->input = input_create(&config);
     impl_->reflex = reflex_create();
-    if (!impl_->input || !impl_->reflex) {
+    impl_->lifecycle = lifecycle_create(1200);
+    if (!impl_->input || !impl_->reflex || !impl_->lifecycle) {
         if (error) *error = "A native module failed to create its runtime instance.";
+        impl_->unload();
+        return false;
+    }
+    if (impl_->lifecycle_transition(impl_->lifecycle, TOPBOT_LIFECYCLE_MODULES_READY) != 0) {
+        if (error) *error = "Lifecycle.dll rejected the ModulesReady transition.";
         impl_->unload();
         return false;
     }
@@ -349,10 +395,50 @@ void NativeModuleRuntime::release_all() noexcept {
 #endif
 }
 
+void NativeModuleRuntime::heartbeat() noexcept {
+#ifdef _WIN32
+    if (impl_ && impl_->lifecycle) impl_->lifecycle_heartbeat(impl_->lifecycle);
+#endif
+}
+
+bool NativeModuleRuntime::lifecycle_signal(LifecycleSignal signal, std::string* error) noexcept {
+#ifdef _WIN32
+    if (!impl_ || !impl_->lifecycle) {
+        if (error) *error = "Lifecycle.dll is not initialized.";
+        return false;
+    }
+    std::uint32_t event = TOPBOT_LIFECYCLE_REQUIRE_RECOVERY;
+    switch (signal) {
+    case LifecycleSignal::Start: event = TOPBOT_LIFECYCLE_START; break;
+    case LifecycleSignal::Pause: event = TOPBOT_LIFECYCLE_PAUSE; break;
+    case LifecycleSignal::RecoveryRequired: event = TOPBOT_LIFECYCLE_REQUIRE_RECOVERY; break;
+    case LifecycleSignal::BeginShutdown: event = TOPBOT_LIFECYCLE_BEGIN_SHUTDOWN; break;
+    case LifecycleSignal::FinishShutdown: event = TOPBOT_LIFECYCLE_FINISH_SHUTDOWN; break;
+    }
+    const auto result = impl_->lifecycle_transition(impl_->lifecycle, event);
+    if (result != 0 && error) *error = "Lifecycle.dll rejected state transition (code " +
+                                       std::to_string(result) + ").";
+    return result == 0;
+#else
+    (void)signal;
+    if (error) *error = "Lifecycle DLL requires Windows.";
+    return false;
+#endif
+}
+
+bool NativeModuleRuntime::lifecycle_recovery_required() const noexcept {
+#ifdef _WIN32
+    return impl_ && impl_->lifecycle &&
+        impl_->lifecycle_state(impl_->lifecycle) == TOPBOT_LIFECYCLE_RECOVERY_REQUIRED;
+#else
+    return true;
+#endif
+}
+
 bool NativeModuleRuntime::loaded() const noexcept {
 #ifdef _WIN32
     return impl_ && impl_->input && impl_->reflex && impl_->input_dll &&
-           impl_->movement_dll && impl_->reflex_dll;
+           impl_->movement_dll && impl_->reflex_dll && impl_->lifecycle_dll && impl_->lifecycle;
 #else
     return false;
 #endif
