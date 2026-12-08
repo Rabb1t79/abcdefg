@@ -133,6 +133,47 @@ TOPBOT_MODULE_API uint32_t topbot_reflex_state(const TopbotReflex* reflex);
 TOPBOT_MODULE_API uint64_t topbot_reflex_state_version(const TopbotReflex* reflex);
 TOPBOT_MODULE_API uint64_t topbot_reflex_command_id(const TopbotReflex* reflex);
 
+
+typedef struct TopbotLifecycle TopbotLifecycle;
+
+typedef enum TopbotLifecycleState {
+    TOPBOT_LIFECYCLE_COLD = 0,
+    TOPBOT_LIFECYCLE_READY = 1,
+    TOPBOT_LIFECYCLE_RUNNING = 2,
+    TOPBOT_LIFECYCLE_PAUSED = 3,
+    TOPBOT_LIFECYCLE_RECOVERY_REQUIRED = 4,
+    TOPBOT_LIFECYCLE_STOPPING = 5,
+    TOPBOT_LIFECYCLE_STOPPED = 6
+} TopbotLifecycleState;
+
+typedef enum TopbotLifecycleEvent {
+    TOPBOT_LIFECYCLE_MODULES_READY = 1,
+    TOPBOT_LIFECYCLE_START = 2,
+    TOPBOT_LIFECYCLE_PAUSE = 3,
+    TOPBOT_LIFECYCLE_REQUIRE_RECOVERY = 4,
+    TOPBOT_LIFECYCLE_BEGIN_SHUTDOWN = 5,
+    TOPBOT_LIFECYCLE_FINISH_SHUTDOWN = 6
+} TopbotLifecycleEvent;
+
+typedef struct TopbotLifecycleSnapshot {
+    uint32_t struct_size;
+    uint32_t state;
+    uint64_t generation;
+    uint64_t heartbeat_count;
+    uint64_t transition_count;
+} TopbotLifecycleSnapshot;
+
+/* Lifecycle.dll is the Heart: session transitions and main-loop watchdog. */
+TOPBOT_MODULE_API uint32_t topbot_lifecycle_abi_version(void);
+TOPBOT_MODULE_API TopbotLifecycle* topbot_lifecycle_create(uint32_t heartbeat_timeout_ms);
+TOPBOT_MODULE_API void topbot_lifecycle_destroy(TopbotLifecycle* lifecycle);
+TOPBOT_MODULE_API int32_t topbot_lifecycle_transition(TopbotLifecycle* lifecycle,
+                                                      uint32_t event);
+TOPBOT_MODULE_API void topbot_lifecycle_heartbeat(TopbotLifecycle* lifecycle);
+TOPBOT_MODULE_API uint32_t topbot_lifecycle_state(TopbotLifecycle* lifecycle);
+TOPBOT_MODULE_API int32_t topbot_lifecycle_snapshot(TopbotLifecycle* lifecycle,
+                                                     TopbotLifecycleSnapshot* snapshot_out);
+
 #ifdef __cplusplus
 }
 #endif
