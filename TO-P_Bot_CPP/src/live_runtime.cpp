@@ -219,7 +219,10 @@ int run_live_bot(const LiveConfig& config) {
     DiagnosticLog diagnostics(log_path());
     const SearchConfig search_config = make_search_config(config);
     const Planner planner(search_config);
-    const ModuleTiming movement_timing{};
+    ModuleTiming movement_timing{};
+    movement_timing.default_hold_ms = static_cast<std::uint32_t>(std::clamp(config.key_hold_ms, 8, 80));
+    movement_timing.hold_key_ms = static_cast<std::uint32_t>(std::clamp(config.hold_key_ms, 8, 100));
+    movement_timing.i_rotation_hold_ms = static_cast<std::uint32_t>(std::clamp(config.i_rotation_key_ms, 12, 100));
 
     std::cout << "TO-P Bot native modular runtime 0.3\n"
               << "F9 start/pause | F8 manual vision dump | F10 exit\n"
@@ -235,7 +238,6 @@ int run_live_bot(const LiveConfig& config) {
     bool previous_f9 = false, previous_f8 = false, previous_f10 = false;
     bool initialized = false;
     bool preplan_valid = false;
-    bool waiting_for_preview = false;
     std::optional<StateManager> manager;
     std::optional<Plan> pending_lock_plan;
     std::optional<GameState> pending_next_state;
@@ -279,6 +281,22 @@ int run_live_bot(const LiveConfig& config) {
                     lines_total += static_cast<std::uint64_t>(transition.lines_cleared);
                     predicted_game_points += transition.points;
                     const auto& committed = manager->state();
+                    const bool model_handoff_matches =
+                        committed.board == pending_next_state->board &&
+                        committed.current_piece == pending_next_state->current_piece &&
+                        committed.next_queue == pending_next_state->next_queue &&
+                        committed.hold == pending_next_state->hold &&
+                        committed.back_to_back == pending_next_state->back_to_back &&
+                        committed.combo == pending_next_state->combo &&
+                        committed.version == pending_next_state->version;
+                    if (!model_handoff_matches) {
+                        diagnostics.event("model_handoff_mismatch", committed,
+                            "StateManager commit differs from the previously generated predicted next state");
+                        std::cout << "Internal model handoff mismatch; stopping before the next piece.\n";
+                        running = false;
+                        recovery_latched = true;
+                        modules.release_all();
+                    }
 
                     std::ostringstream message;
                     message << plan_description(*pending_lock_plan)
@@ -304,7 +322,6 @@ int run_live_bot(const LiveConfig& config) {
                         };
                     } else {
                         current_spawn_state.reset();
-                        waiting_for_preview = true;
                     }
                     pending_lock_plan.reset();
                     pending_next_state.reset();
@@ -386,7 +403,6 @@ int run_live_bot(const LiveConfig& config) {
                     diagnostics.event("preview_feed_not_accepted", manager->state(), queue_error);
                     last_preview_warning_version = manager->state().version;
                 }
-                if (manager->state().current_piece) waiting_for_preview = false;
             }
         }
 
@@ -437,7 +453,6 @@ int run_live_bot(const LiveConfig& config) {
 
         const auto& game_state = manager->state();
         if (!game_state.current_piece) {
-            waiting_for_preview = true;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
@@ -510,7 +525,6 @@ int run_live_bot(const LiveConfig& config) {
         if (!predicted_next.current_piece) {
             // Never execute the last known piece when the following current piece is unknown.
             // The asynchronous Next scanner must first extend the trusted queue.
-            waiting_for_preview = true;
             std::this_thread::sleep_for(std::chrono::milliseconds(12));
             continue;
         }
