@@ -5,15 +5,17 @@
 #include "topbot/state_manager.hpp"
 #include "topbot/vision.hpp"
 #include "topbot/win32_capture.hpp"
-#include "topbot/win32_input.hpp"
+#include "topbot/module_runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <exception>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -115,47 +117,58 @@ void set_dpi_awareness() {
 #endif
 }
 
-BoardDifference compare_visible_boards(const Board& expected, const Board& observed) {
-    BoardDifference diff;
-    // Rows 0-1 are hidden by the game's viewport and cannot be judged from pixels.
-    for (int y = kHiddenRows; y < kBoardHeight; ++y) {
-        for (int x = 0; x < kBoardWidth; ++x) {
-            const bool a = expected.occupied(x, y);
-            const bool b = observed.occupied(x, y);
-            if (a && !b) { ++diff.missing_cells; diff.missing.push_back({x, y}); }
-            if (!a && b) { ++diff.added_cells; diff.added.push_back({x, y}); }
-        }
-    }
-    return diff;
-}
+class PreviewScanner {
+public:
+    ~PreviewScanner() { stop(); }
 
-bool execute_plan(Win32WindowCapture& capture, Win32Input& input,
-                  const Plan& plan, const LiveConfig& config, std::string* error) {
-    auto send = [&](Action action, int duration) {
-        if (!capture.is_foreground()) {
-            if (error) *error = "Game window lost foreground before action " + to_string(action);
-            return false;
-        }
-        if (!input.send(action, std::chrono::milliseconds(duration))) {
-            if (error) *error = "SendInput failed for action " + to_string(action);
-            return false;
-        }
+    void start(const std::wstring& title_token) {
+        if (worker_.joinable()) return;
+        stop_requested_.store(false);
+        worker_ = std::thread([this, title_token] {
+            try {
+                Win32WindowCapture capture(title_token);
+                std::string error;
+                if (!capture.locate(&error)) return;
+                BoardRecognizer recognizer;
+                while (!stop_requested_.load()) {
+                    Frame frame;
+                    if (capture.capture(frame, nullptr)) {
+                        auto queue = recognizer.read_queue(frame);
+                        if (!queue.empty()) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            latest_queue_ = std::move(queue);
+                            latest_sequence_ = frame.sequence;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                }
+            } catch (...) {
+                // Preview acquisition is advisory. It must never terminate the Host or input modules.
+            }
+        });
+    }
+
+    void stop() noexcept {
+        stop_requested_.store(true);
+        if (worker_.joinable()) worker_.join();
+    }
+
+    bool take_latest(std::vector<Piece>& queue) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (latest_sequence_ == 0 || latest_sequence_ == consumed_sequence_) return false;
+        consumed_sequence_ = latest_sequence_;
+        queue = latest_queue_;
         return true;
-    };
-
-    if (plan.use_hold && !send(Action::Hold, config.hold_key_ms)) return false;
-    for (const auto action : plan.placement.route) {
-        int duration = config.key_hold_ms;
-        if (plan.action_piece == Piece::I &&
-            (action == Action::RotateCW || action == Action::RotateCCW))
-            duration = config.i_rotation_key_ms;
-        if (!send(action, duration)) return false;
     }
-    // Preserve a T-Spin's final rotation and let the game gravity lock it.
-    if (plan.predicted_transition.tspin_kind == 0)
-        return send(Action::HardDrop, config.key_hold_ms);
-    return true;
-}
+
+private:
+    std::atomic<bool> stop_requested_{false};
+    std::mutex mutex_;
+    std::thread worker_;
+    std::vector<Piece> latest_queue_;
+    std::uint64_t latest_sequence_{0};
+    std::uint64_t consumed_sequence_{0};
+};
 
 void print_snapshot(const Frame& frame, const BoardRecognizer& recognizer) {
     const auto board = recognizer.read_board(frame);
@@ -194,117 +207,212 @@ int run_live_bot(const LiveConfig& config) {
         std::cerr << error << "\n";
         return 2;
     }
-    Win32Input input;
+
+    NativeModuleRuntime modules;
+    if (!modules.load(capture.native_handle(), &error)) {
+        std::cerr << "Native module initialization failed: " << error << "\n";
+        return 3;
+    }
+
     BoardRecognizer recognizer;
+    PreviewScanner preview_scanner;
     DiagnosticLog diagnostics(log_path());
     const SearchConfig search_config = make_search_config(config);
     const Planner planner(search_config);
+    const ModuleTiming movement_timing{};
 
-    std::cout << "TO-P Bot C++ live runtime 0.2\n"
-              << "F9 start/pause | F8 vision dump | F10 exit\n"
+    std::cout << "TO-P Bot native modular runtime 0.3\n"
+              << "F9 start/pause | F8 manual vision dump | F10 exit\n"
+              << "Modules: Input / Movement / Reflex (ABI v1)\n"
               << "Start from a fresh single-player game with an empty field. HOLD initial="
               << (config.initial_hold ? std::string(1, *config.initial_hold) : "empty") << "\n"
-              << "The first piece is color-identified; later piece type comes from trusted Next[0].\n"
+              << "The first piece is bootstrapped visually. Next preview is read asynchronously;\n"
+              << "per-action movement and lock progression are model/event driven, not screenshot gated.\n"
               << "Log: topbot_live.log (next to the executable)\n";
 
     bool running = false;
-    // A manually paused bot can resume. Any uncertain in-game transition latches
-    // recovery and forbids reusing the stale in-memory board on a later F9 press.
     bool recovery_latched = false;
     bool previous_f9 = false, previous_f8 = false, previous_f10 = false;
     bool initialized = false;
-    bool waiting_for_spawn = false;
+    bool preplan_valid = false;
+    bool waiting_for_preview = false;
     std::optional<StateManager> manager;
     std::optional<Plan> pending_lock_plan;
     std::optional<GameState> pending_next_state;
-    // A first-cell spawn detector can infer the piece's current vertical offset.
-    // Keep that observation so the first route starts from the actual visible state,
-    // not an assumed pristine spawn coordinate.
     std::optional<PieceState> current_spawn_state;
     std::future<std::optional<Plan>> preplan_future;
-    bool preplan_valid = false;
-    Clock::time_point spawn_wait_started{};
-    Clock::time_point capture_error_started{};
+    std::uint64_t next_command_id = 1;
     std::uint64_t pieces_played = 0;
     std::uint64_t lines_total = 0;
+    std::int64_t predicted_game_points = 0;
+    std::uint64_t last_preview_warning_version = 0;
 
     while (true) {
+        // Drain native input events before handling hotkeys. The Host remains responsive
+        // while the Input DLL owns the actual press/hold/release timing.
+        if (pending_lock_plan) {
+            const auto update = modules.poll();
+            if (update.events_processed != 0) {
+                diagnostics.event("input_events_drained", manager->state(),
+                    "command_id=" + std::to_string(next_command_id - 1) +
+                    " count=" + std::to_string(update.events_processed) +
+                    " last_event=" + std::to_string(update.last_event_type) +
+                    " pulse=" + std::to_string(update.last_pulse_index));
+            }
+
+            if (update.state == ModuleExecutionState::Completed) {
+                if (!pending_next_state || !pending_lock_plan) {
+                    diagnostics.event("reflex_state_invalid", manager->state(),
+                                      "input completed without a pending placement");
+                    modules.release_all();
+                    running = false;
+                    recovery_latched = true;
+                } else if (!manager->commit_lock(*pending_lock_plan, &error)) {
+                    diagnostics.event("predicted_commit_rejected", manager->state(), error);
+                    std::cout << "Predicted lock commit rejected: " << error << "; paused.\n";
+                    modules.release_all();
+                    running = false;
+                    recovery_latched = true;
+                } else {
+                    ++pieces_played;
+                    const auto& transition = pending_lock_plan->predicted_transition;
+                    lines_total += static_cast<std::uint64_t>(transition.lines_cleared);
+                    predicted_game_points += transition.points;
+                    const auto& committed = manager->state();
+
+                    std::ostringstream message;
+                    message << plan_description(*pending_lock_plan)
+                            << " lines=" << transition.lines_cleared
+                            << " predicted_game_points=" << transition.points
+                            << " predicted_total_game_points=" << predicted_game_points
+                            << " lock_basis=input_sequence_completed";
+                    diagnostics.event("predicted_lock_committed", committed, message.str());
+
+                    std::cout << "Predicted lock v" << committed.version
+                              << " piece=" << to_char(pending_lock_plan->action_piece)
+                              << " lines=" << transition.lines_cleared
+                              << " game_points+=" << transition.points
+                              << " predicted_game_points=" << predicted_game_points
+                              << " board_cells=" << committed.board.occupied_count()
+                              << " HOLD=" << (committed.hold ? std::string(1, to_char(*committed.hold)) : "-")
+                              << " total_lines=" << lines_total
+                              << " (model prediction; not an external game-score read)\n";
+
+                    if (committed.current_piece) {
+                        current_spawn_state = PieceState{
+                            *committed.current_piece, 0, kSpawnX, kSpawnY, false
+                        };
+                    } else {
+                        current_spawn_state.reset();
+                        waiting_for_preview = true;
+                    }
+                    pending_lock_plan.reset();
+                    pending_next_state.reset();
+                }
+            } else if (update.state == ModuleExecutionState::Cancelled ||
+                       update.state == ModuleExecutionState::Failed ||
+                       update.state == ModuleExecutionState::TimedOut) {
+                const std::string reason = update.error.empty()
+                    ? "native reflex sequence did not complete" : update.error;
+                diagnostics.event("reflex_execution_failed", manager->state(), reason);
+                std::cout << "Reflex execution failed: " << reason
+                          << "; state is uncertain, paused for a fresh game.\n";
+                modules.release_all();
+                running = false;
+                recovery_latched = true;
+                preplan_valid = false;
+            }
+        }
+
         if (key_pressed_edge(kVkF10, previous_f10)) {
             std::cout << "Exit requested.\n";
-            input.release_all();
+            modules.release_all();
+            preview_scanner.stop();
             return 0;
         }
+
         if (key_pressed_edge(kVkF8, previous_f8)) {
             Frame frame;
             if (capture.capture(frame, &error)) print_snapshot(frame, recognizer);
-            else std::cout << "Vision capture failed: " << error << "\n";
+            else std::cout << "Manual vision capture failed: " << error << "\n";
         }
+
         if (key_pressed_edge(kVkF9, previous_f9)) {
             if (running) {
+                if (pending_lock_plan) {
+                    modules.release_all();
+                    recovery_latched = true;
+                    std::cout << "Pause requested during an active motor sequence; recovery is latched.\n";
+                } else {
+                    std::cout << ">> PAUSED\n";
+                }
                 running = false;
-                std::cout << ">> PAUSED\n";
-                input.release_all();
+                preview_scanner.stop();
+                modules.release_all();
             } else if (recovery_latched) {
-                std::cout << "Recovery is latched: this process cannot resume with stale game state. "
-                             "Exit with F10, restart on a fresh single-player game, then press F9.\n";
+                std::cout << "Recovery is latched: this process will not continue from an uncertain state. "
+                             "Exit with F10 and restart on a fresh single-player game.\n";
             } else if (!capture.bring_to_front(&error)) {
                 std::cout << "Cannot start: " << error << "\n";
             } else {
                 running = true;
+                preview_scanner.start(config.window_title_token);
                 std::cout << ">> RUN\n";
             }
         }
+
         if (!running) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
-            continue;
-        }
-        if (!capture.is_foreground()) {
-            std::cout << "Game window lost foreground; input paused. Click game and press F9.\n";
-            running = false;
-            input.release_all();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
 
-        Frame frame;
-        if (!capture.capture(frame, &error)) {
-            if (capture_error_started == Clock::time_point{}) capture_error_started = Clock::now();
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - capture_error_started).count();
-            if (elapsed >= config.capture_error_timeout_ms) {
-                const GameState empty_state{};
-                diagnostics.event("capture_timeout", manager ? manager->state() : empty_state, error);
-                std::cout << "Capture unavailable for " << elapsed << "ms: " << error << "; paused.\n";
-                running = false;
-                if (waiting_for_spawn) recovery_latched = true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
+        if (!capture.is_foreground()) {
+            std::cout << "Game window lost foreground; input cancelled and state recovery latched.\n";
+            modules.release_all();
+            running = false;
+            if (pending_lock_plan) recovery_latched = true;
+            preview_scanner.stop();
             continue;
         }
-        capture_error_started = Clock::time_point{};
-        const Board observed_board = recognizer.read_board(frame);
-        const auto visible_queue = recognizer.read_queue(frame);
+
+        // Queue preview is a low-frequency asynchronous feed only. It extends a trusted
+        // queue prefix, but never moves the active piece, confirms a lock, or gates a keypress.
+        if (initialized) {
+            std::vector<Piece> preview;
+            if (preview_scanner.take_latest(preview)) {
+                std::string queue_error;
+                if (!manager->refresh_next_queue(preview, &queue_error) &&
+                    last_preview_warning_version != manager->state().version) {
+                    diagnostics.event("preview_feed_not_accepted", manager->state(), queue_error);
+                    last_preview_warning_version = manager->state().version;
+                }
+                if (manager->state().current_piece) waiting_for_preview = false;
+            }
+        }
 
         if (!initialized) {
+            Frame frame;
+            if (!capture.capture(frame, &error)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
+                continue;
+            }
+            const Board observed_board = recognizer.read_board(frame);
+            const auto visible_queue = recognizer.read_queue(frame);
             const auto initial_piece = recognizer.identify_initial_piece_by_color(frame, observed_board);
             if (!initial_piece) {
                 std::cout << "Waiting for a clearly visible first piece in the spawn area...\n";
-                std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
                 continue;
             }
-            const auto initial_spawn = recognizer.detect_trusted_spawn(frame, observed_board, Board{}, *initial_piece);
-            if (!initial_spawn) {
-                std::cout << "Detected first-piece color " << to_char(*initial_piece)
-                          << " but no matching spawn cell yet.\n";
-                std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
+            const auto initial_spawn = recognizer.detect_trusted_spawn(
+                frame, observed_board, Board{}, *initial_piece);
+            if (!initial_spawn || visible_queue.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
             }
-            if (visible_queue.empty()) {
-                std::cout << "Current piece=" << to_char(*initial_piece)
-                          << ", but Next preview is not readable yet. Waiting.\n";
-                std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
-                continue;
-            }
+
             GameState initial;
-            initial.board = Board{}; // fresh-game invariant: never seed from Ghost-contaminated pixels
+            initial.board = Board{};
             initial.current_piece = *initial_piece;
             initial.next_queue = visible_queue;
             initial.hold = parse_hold(config.initial_hold);
@@ -312,133 +420,28 @@ int run_live_bot(const LiveConfig& config) {
             manager.emplace(std::move(initial));
             current_spawn_state = initial_spawn->state;
             initialized = true;
-            std::cout << "Initialized fresh game: current=" << to_char(*initial_piece)
-                      << " Next=" << queue_text(visible_queue) << "\n";
-            diagnostics.event("game_initialized", manager->state(), "fresh game initialized from current-piece color and Next preview");
-        } else if (waiting_for_spawn) {
-            if (!pending_lock_plan || !pending_next_state || !pending_next_state->current_piece) {
-                const auto& state = manager->state();
-                std::cout << "Pending lock state is incomplete; entering recovery pause.\n";
-                diagnostics.event("pending_state_invalid", state, "pending plan or expected next piece is missing");
-                running = false;
-                recovery_latched = true;
-                waiting_for_spawn = false;
-                continue;
-            }
-            const Piece expected_piece = *pending_next_state->current_piece;
-            const auto spawn = recognizer.detect_trusted_spawn(
-                frame, observed_board, pending_next_state->board, expected_piece);
-            if (!spawn) {
-                const auto age = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - spawn_wait_started).count();
-                if (age >= config.spawn_timeout_seconds) {
-                    diagnostics.event("spawn_timeout", manager->state(), "next piece did not appear; predicted lock was NOT committed");
-                    std::cout << "Spawn timeout after " << age
-                              << "s. Predicted lock was not committed; paused for diagnosis.\n";
-                    running = false;
-                    recovery_latched = true;
-                    waiting_for_spawn = false;
-                    preplan_valid = false;
-                    pending_lock_plan.reset();
-                    pending_next_state.reset();
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
-                continue;
-            }
+            preview_scanner.start(config.window_title_token);
+            diagnostics.event("game_initialized", manager->state(),
+                "bootstrap uses initial active-piece color and Next preview; subsequent progression is model/event driven");
+            std::cout << "Initialized: current=" << to_char(*initial_piece)
+                      << " Next=" << queue_text(visible_queue)
+                      << " spawn_offset=" << (initial_spawn->state.y - kSpawnY) << "\n";
+            continue;
+        }
 
-            // Remove the visible subset of the newly spawned piece from the
-            // screenshot before comparing the settled field. This is a guard,
-            // not a resynchronization: large differences stop the bot and the
-            // observed pixels never overwrite the authoritative board.
-            Board observed_settled = observed_board;
-            for (const auto cell : spawn->observed_piece_cells) {
-                observed_settled.rows[static_cast<std::size_t>(cell.y)] &=
-                    static_cast<std::uint16_t>(~(1u << cell.x));
-            }
-            int ghost_cells_filtered = 0;
-            for (const auto cell : spawn->projected_ghost_cells) {
-                if (cell.y < kHiddenRows || cell.y >= kBoardHeight) continue;
-                const auto bit = static_cast<std::uint16_t>(1u << cell.x);
-                if ((observed_settled.rows[static_cast<std::size_t>(cell.y)] & bit) != 0 &&
-                    !pending_next_state->board.occupied(cell.x, cell.y)) {
-                    observed_settled.rows[static_cast<std::size_t>(cell.y)] &=
-                        static_cast<std::uint16_t>(~bit);
-                    ++ghost_cells_filtered;
-                }
-            }
-            const auto visual_difference = compare_visible_boards(
-                pending_next_state->board, observed_settled);
-            const int mismatch_total = visual_difference.missing_cells + visual_difference.added_cells;
-            if (mismatch_total > config.max_visual_mismatch_cells) {
-                const std::string message = "visible board differs from predicted lock: missing=" +
-                    std::to_string(visual_difference.missing_cells) + ", added=" +
-                    std::to_string(visual_difference.added_cells) +
-                    "; predicted state retained and lock not committed";
-                diagnostics.event("board_divergence", manager->state(), message);
-                std::cout << "BOARD DIVERGENCE: " << message << "; paused before next-piece input.\n";
-                running = false;
-                recovery_latched = true;
-                waiting_for_spawn = false;
-                preplan_valid = false;
-                pending_lock_plan.reset();
-                pending_next_state.reset();
-                continue;
-            }
-
-            // The first colored spawn cell plus a bounded board check confirms
-            // the preceding piece actually locked. Only now atomically advance
-            // board/HOLD/queue.
-            if (!manager->commit_lock(*pending_lock_plan, &error)) {
-                diagnostics.event("lock_commit_rejected", manager->state(), error);
-                std::cout << "Lock commit rejected: " << error << "; paused.\n";
-                running = false;
-                recovery_latched = true;
-                waiting_for_spawn = false;
-                continue;
-            }
-            ++pieces_played;
-            lines_total += static_cast<std::uint64_t>(pending_lock_plan->predicted_transition.lines_cleared);
-            const auto& committed = manager->state();
-            std::cout << "Lock confirmed v" << committed.version
-                      << " action_piece=" << to_char(pending_lock_plan->action_piece)
-                      << " lines=" << pending_lock_plan->predicted_transition.lines_cleared
-                      << " next=" << to_char(expected_piece)
-                      << " matched_spawn_cells=" << spawn->matched_cells
-                      << " board_cells=" << committed.board.occupied_count()
-                      << " HOLD=" << (committed.hold ? std::string(1, to_char(*committed.hold)) : "-")
-                      << " total_lines=" << lines_total << "\n";
-            diagnostics.event("lock_committed", committed,
-                plan_description(*pending_lock_plan) + " visual_missing=" +
-                std::to_string(visual_difference.missing_cells) + " visual_added=" +
-                std::to_string(visual_difference.added_cells) + " ghost_filtered=" +
-                std::to_string(ghost_cells_filtered));
-            pending_lock_plan.reset();
-            pending_next_state.reset();
-            waiting_for_spawn = false;
-            current_spawn_state = spawn->state;
-
-            // The Next preview may now expose new tail pieces. It can extend a
-            // matching trusted prefix, but it is never allowed to rewrite it.
-            std::string queue_error;
-            if (!visible_queue.empty() && !manager->refresh_next_queue(visible_queue, &queue_error)) {
-                std::cout << "Preview validation warning: " << queue_error << "\n";
-                diagnostics.event("preview_mismatch", manager->state(), queue_error);
-            }
-            std::cout << "Trusted spawn: " << to_char(expected_piece)
-                      << " matched cells=" << spawn->matched_cells
-                      << " offset=" << (spawn->state.y - kSpawnY) << "\n";
+        // Only one motor command may own the input device at a time.
+        if (pending_lock_plan) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
         }
 
         const auto& game_state = manager->state();
         if (!game_state.current_piece) {
-            std::cout << "No trusted current piece remains in preview queue; paused safely.\n";
-            diagnostics.event("queue_exhausted", game_state, "no trusted current piece after confirmed lock");
-            running = false;
-            recovery_latched = true;
+            waiting_for_preview = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
 
-        // The background plan must match the exact version committed only after
-        // a newly spawned cell confirms the previous lock.
         std::optional<Plan> selected_plan;
         if (preplan_valid && preplan_future.valid()) {
             if (preplan_future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -446,120 +449,107 @@ int run_live_bot(const LiveConfig& config) {
                     selected_plan = preplan_future.get();
                 } catch (const std::exception& ex) {
                     diagnostics.event("preplan_exception", game_state, ex.what());
-                    std::cout << "Background preplan failed; using synchronous planner: " << ex.what() << "\n";
+                    std::cout << "Background preplan failed: " << ex.what() << "\n";
                 } catch (...) {
                     diagnostics.event("preplan_exception", game_state, "unknown background planning exception");
                 }
+                preplan_valid = false;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
             }
-            preplan_valid = false;
         }
+
         if (selected_plan && (selected_plan->based_on_version != game_state.version ||
                               selected_plan->root_spawn_piece != *game_state.current_piece)) {
-            diagnostics.event("stale_preplan", game_state, "preplan version or root piece mismatch; discarded");
+            diagnostics.event("stale_preplan", game_state,
+                              "preplan version or root piece mismatch; discarded");
             selected_plan.reset();
         }
-        // Keep a ready preplan even when gravity has advanced the piece.
-        // The route is revalidated below from the observed live spawn state;
-        // only an unreachable target forces a fresh search.
-        if (!selected_plan)
-            selected_plan = planner.plan(game_state, current_spawn_state);
+        if (!selected_plan) selected_plan = planner.plan(game_state, current_spawn_state);
         if (!selected_plan) {
-            std::cout << "No legal plan for current state; paused. Board hash=" << game_state.board.hash() << "\n";
-            diagnostics.event("no_plan", game_state, "planner returned no legal plan; paused instead of retrying forever");
+            diagnostics.event("no_plan", game_state,
+                              "planner returned no legal placement; paused instead of issuing an unverified route");
+            std::cout << "No legal placement for current state; paused.\n";
             running = false;
             recovery_latched = true;
+            preview_scanner.stop();
             continue;
         }
 
         Plan plan = *selected_plan;
         auto route_start_for = [&](const Plan& candidate) {
-            // Pressing C respawns the held/next piece at the game's spawn origin;
-            // without HOLD, start from the first-cell position inferred by vision.
             if (!candidate.use_hold && current_spawn_state &&
                 current_spawn_state->piece == candidate.action_piece)
                 return *current_spawn_state;
             return PieceState{candidate.action_piece, 0, kSpawnX, kSpawnY, false};
         };
-        auto verified_direct_route = harddrop_route(
+        auto verified_route = harddrop_route(
             game_state.board, plan.action_piece, route_start_for(plan), plan.placement);
-        if (!verified_direct_route) {
-            // A preplan may target a location no longer reachable from the actual
-            // fallen spawn position. Re-run the planner from the observed live
-            // state before rejecting the piece.
+        if (!verified_route) {
             selected_plan = planner.plan(game_state, current_spawn_state);
             if (selected_plan) {
                 plan = *selected_plan;
-                verified_direct_route = harddrop_route(
+                verified_route = harddrop_route(
                     game_state.board, plan.action_piece, route_start_for(plan), plan.placement);
             }
         }
-        if (!verified_direct_route) {
-            const std::string message = "no verified direct-harddrop route from the observed spawn state; no input sent";
-            diagnostics.event("unsupported_route", game_state, message);
-            std::cout << "Unsupported route: " << message << "; paused without sending inputs.\n";
+        if (!verified_route) {
+            diagnostics.event("unsupported_route", game_state,
+                              "no rule-verified hard-drop route from the model spawn state; no input sent");
+            std::cout << "No verified route from the model spawn state; paused.\n";
             running = false;
             recovery_latched = true;
             preplan_valid = false;
+            preview_scanner.stop();
             continue;
         }
-        // Always execute the route freshly verified against this exact board.
-        plan.placement.route = *verified_direct_route;
+        plan.placement.route = *verified_route;
+
+        const GameState predicted_next = future_state_after(game_state, plan);
+        if (!predicted_next.current_piece) {
+            // Never execute the last known piece when the following current piece is unknown.
+            // The asynchronous Next scanner must first extend the trusted queue.
+            waiting_for_preview = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+            continue;
+        }
+
         std::cout << "Plan #" << (pieces_played + 1) << ": " << plan_description(plan) << "\n";
         if (plan.normal_score && plan.hold_score) {
-            std::cout << "  HOLD scores normal=" << *plan.normal_score << " swap=" << *plan.hold_score
-                      << " threshold=" << plan.hold_min_diff << " -> " << (plan.use_hold ? "C" : "keep") << "\n";
+            std::cout << "  HOLD planner_score normal=" << *plan.normal_score
+                      << " swap=" << *plan.hold_score
+                      << " threshold=" << plan.hold_min_diff
+                      << " -> " << (plan.use_hold ? "use" : "keep") << "\n";
         }
+        std::cout << "  predicted game points for this lock="
+                  << plan.predicted_transition.points
+                  << " lines=" << plan.predicted_transition.lines_cleared << "\n";
 
-        // Compute the following plan concurrently with the current action route.
-        const GameState predicted_next = future_state_after(game_state, plan);
+        // Start the next decision while the current input sequence runs asynchronously.
         preplan_valid = false;
-        if (predicted_next.current_piece) {
-            launch_preplan(preplan_future, predicted_next, search_config);
-            preplan_valid = true;
-            diagnostics.event("preplan_started", game_state,
-                "target_version=" + std::to_string(predicted_next.version) +
-                " next=" + std::string(1, to_char(*predicted_next.current_piece)));
-        }
+        launch_preplan(preplan_future, predicted_next, search_config);
+        preplan_valid = true;
 
-        if (!capture.is_foreground() && !capture.bring_to_front(&error)) {
-            diagnostics.event("foreground_lost", game_state, error);
-            std::cout << "Lost foreground before input: " << error << "; paused.\n";
-            running = false;
-            preplan_valid = false;
-            continue;
-        }
-        const auto exec_started = Clock::now();
-        if (!execute_plan(capture, input, plan, config, &error)) {
-            input.release_all();
-            diagnostics.event("input_failure", game_state, error);
-            std::cout << "Input execution failed: " << error << "; predicted state not committed. Paused.\n";
+        if (!modules.submit_placement(plan, next_command_id++, movement_timing, &error)) {
+            diagnostics.event("input_batch_rejected", game_state, error);
+            std::cout << "Input batch rejected: " << error << "; paused.\n";
+            modules.release_all();
             running = false;
             recovery_latched = true;
             preplan_valid = false;
+            preview_scanner.stop();
             continue;
         }
-        const auto exec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - exec_started).count();
-        std::cout << "Actions sent for " << to_char(plan.action_piece) << " in " << exec_ms
-                  << "ms; waiting for trusted Next[0] spawn before committing lock.\n";
-        diagnostics.event("actions_sent", game_state, plan_description(plan));
 
         pending_lock_plan = plan;
         pending_next_state = predicted_next;
         current_spawn_state.reset();
-        if (!pending_next_state->current_piece) {
-            std::cout << "Preview is exhausted after the planned lock. Runtime will not guess the next piece.\n";
-            diagnostics.event("preview_exhausted", game_state, "cannot identify next spawn from an empty trusted queue");
-            running = false;
-            recovery_latched = true;
-            pending_lock_plan.reset();
-            pending_next_state.reset();
-            preplan_valid = false;
-            continue;
-        }
-        waiting_for_spawn = true;
-        spawn_wait_started = Clock::now();
-        std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
+        diagnostics.event("input_batch_submitted", game_state,
+            plan_description(plan) + " state_version=" + std::to_string(plan.based_on_version));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
+
 
 } // namespace topbot
