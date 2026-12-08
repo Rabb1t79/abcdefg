@@ -12,9 +12,9 @@ struct LiveConfig {
     int spawn_timeout_seconds{12};
     int capture_error_timeout_ms{1500};
     int max_visual_mismatch_cells{6};
-    int key_hold_ms{16};
-    int hold_key_ms{18};
-    int i_rotation_key_ms{20};
+    int key_hold_ms{20};
+    int hold_key_ms{22};
+    int i_rotation_key_ms{42};
     int poll_interval_ms{8};
     bool allow_hold{true};
     bool use_top_evaluator{true};
