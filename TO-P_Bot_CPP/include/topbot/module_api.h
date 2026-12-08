@@ -91,6 +91,7 @@ typedef struct TopbotMovementConfig {
     uint32_t hard_drop_hold_ms;
     uint32_t inter_action_gap_ms;
     uint32_t rotation_gap_ms;
+    uint32_t post_rotation_settle_ms;
     uint32_t post_drop_settle_ms;
 } TopbotMovementConfig;
 
