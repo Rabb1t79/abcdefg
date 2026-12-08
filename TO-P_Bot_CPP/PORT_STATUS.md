@@ -1,42 +1,40 @@
 # Migration status — 2026-12-09
 
-## Phase 1: portable native core
+## Core model and planner
 
-- [x] C++17/CMake multi-module project.
-- [x] Fixed-size typed board and game state.
-- [x] Seven piece masks and SRS/I kick data copied from Python v4.
-- [x] Reachable-placement BFS and direct-harddrop route search.
+- [x] C++17 typed 10x22 bitboard and state model.
+- [x] Seven tetromino shapes, SRS/I kick tables and reachable-placement BFS.
+- [x] Direct-hard-drop route verification.
 - [x] Lock, line-clear, B2B/Combo and current T-Spin model.
-- [x] TOP Lua evaluator port and six strategy profiles.
-- [x] Beam search with current/Next/HOLD queue semantics.
-- [x] Version-guarded atomic state commit and explicit recovery gate.
-- [x] Differential parity: evaluator 1,500/1,500; placements 350/350; HOLD/Next planner 60/60.
-- [x] Local native test suite: 68 assertions passed.
+- [x] TOP evaluator and existing HOLD/Next planner retained in the core.
+- [x] Version-guarded authoritative state commits.
+- [x] Historical core differential parity: evaluator 1,500/1,500; placements 350/350; HOLD/Next planner 60/60; 68 native assertions passed.
 
-## Phase 2: first Windows live runtime
+## Modular body / brainstem runtime
 
-- [x] Visible game window discovery and GDI client-area capture.
-- [x] Python v4 reference-layout board and Next recognition.
-- [x] Trusted Next[0] single-cell spawn detection and spawn-row inference.
-- [x] Win32 F8/F9/F10 controls and SendInput actions (left/right/rotate/soft drop/HOLD/hard drop).
-- [x] Detached next-plan worker and two-phase lock handoff.
-- [x] Fixed preplan consumption: ready worker results are now eligible for the spawn handoff; target routes are revalidated from the observed spawn position.
-- [x] Direct-harddrop route revalidation, foreground checks and key-up cleanup.
-- [x] Recovery latch and JSONL diagnostics.
-- [x] Linux compile-check and synthetic vision tests.
+- [x] TopBot.Input.dll: single-owner asynchronous keyboard input, timed key-down/key-up pulses, ordered events, cancellation and key release.
+- [x] TopBot.Movement.dll: movement route compiler, HOLD, normal movement, I-piece rotation timing and hard-drop/settle sequence.
+- [x] TopBot.Reflex.dll: command/state version binding, event-order validation, key-down/key-up pairing and deadline.
+- [x] TopBot.Lifecycle.dll: session states and independent watchdog heartbeat.
+- [x] Versioned C ABI with struct_size checks; no C++ STL ownership crosses DLL boundaries.
+- [x] Host-side DLL loader and C ABI adapter.
+- [x] Host runs movement asynchronously and preplans the next placement while input runs.
+- [x] Main action loop no longer waits for a screenshot after each movement or lock.
+- [x] Next preview is read by a low-frequency background scanner and only extends a trusted queue prefix.
+- [x] Internal game model advances after the asynchronous input sequence and post-drop settle complete; commits are labelled as predicted, not game-confirmed.
+- [x] Planner evaluation and predicted game points are logged separately.
 
-## Still pending
+## Not yet validated / deliberately deferred
 
-- [x] Hosted Windows MSVC x64 build and packaging succeeded (Actions run 48121352656); Windows 10 in-game validation remains pending.
-- [ ] Mid-game attach and initial board/HOLD reconstruction.
-- [ ] HOLD-box visual recognition.
-- [x] Current expected piece's projected Ghost landing cells are filtered from a temporary handoff comparison copy.
-- [ ] Full-field Ghost/animation filtering beyond the current expected piece's projected landing shadow.
-- [ ] Live T-Spin natural-lock and complex soft-drop route verification.
-- [ ] 100/300/1,000-piece soak runs and replay-based mismatch diagnosis.
+- [ ] Latest four-DLL branch build must pass both hosted MSVC x64 and Linux compile checks.
+- [ ] Windows 10 TO-P short supervised gameplay validation.
+- [ ] Verify real key timing, I-piece rotation, HOLD and hard-drop reception in the actual game.
+- [ ] Independent game-side/board auditor to detect missed input without gating every action on screenshots.
+- [ ] Actual TO-P HUD score reading; current predicted_game_points is model-derived, not a HUD read.
+- [ ] Mid-game attach, HOLD-box visual reading, full-field Ghost filtering, natural-lock/T-Spin choreography and long-run soak tests.
 
-## Delivery classification
+## Safety semantics
 
-This folder contains the C++ native core plus the first Windows live-runtime implementation. It is not yet a validated drop-in replacement for Python. Keep the Python source locally as the behavior baseline and fallback until MSVC and live TO-P testing pass.
+Input module completion means that the OS input sequence was injected and released. It does not prove the game processed the input or locked the piece. The Host therefore records predicted_lock_committed; divergence detection by an independent native game-state interface or a low-frequency auditor remains future work. Do not treat this first modular build as safe for unattended long games.
 
-Testing sources, fixtures and smoke probes are kept in the ignored `.local/` directory per the repository's `AGENTS.md` rules; they are not committed.
+Python v4 remains a local behavioral reference and fallback. Its existing recognition implementation is not a runtime dependency of the C++ DLLs.
