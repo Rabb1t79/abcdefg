@@ -553,6 +553,18 @@ int run_live_bot(const LiveConfig& config) {
         }
         plan.placement.route = *verified_route;
 
+        if (modules.lifecycle_recovery_required()) {
+            modules.release_all();
+            running = false;
+            recovery_latched = true;
+            preplan_valid = false;
+            (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
+            preview_scanner.stop();
+            diagnostics.event("lifecycle_watchdog_recovery", game_state,
+                "watchdog expired during planning; no input batch was submitted");
+            continue;
+        }
+
         const GameState predicted_next = future_state_after(game_state, plan);
         if (!predicted_next.current_piece) {
             // Never execute the last known piece when the following current piece is unknown.
