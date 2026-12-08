@@ -41,6 +41,7 @@ if(WIN32)
 endif()
 
 find_package(Threads REQUIRED)
+target_link_libraries(topbot_core PUBLIC Threads::Threads)
 
 add_library(topbot_input SHARED modules/input/input.cpp)
 add_library(topbot_movement SHARED modules/movement/movement.cpp)
