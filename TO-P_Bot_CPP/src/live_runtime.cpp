@@ -122,8 +122,10 @@ public:
     ~PreviewScanner() { stop(); }
 
     void start(const std::wstring& title_token) {
-        if (worker_.joinable()) return;
+        if (active_.load()) return;
+        if (worker_.joinable()) worker_.join();
         stop_requested_.store(false);
+        active_.store(true);
         worker_ = std::thread([this, title_token] {
             try {
                 Win32WindowCapture capture(title_token);
@@ -145,12 +147,14 @@ public:
             } catch (...) {
                 // Preview acquisition is advisory. It must never terminate the Host or input modules.
             }
+            active_.store(false);
         });
     }
 
     void stop() noexcept {
         stop_requested_.store(true);
         if (worker_.joinable()) worker_.join();
+        active_.store(false);
     }
 
     bool take_latest(std::vector<Piece>& queue) {
@@ -163,6 +167,7 @@ public:
 
 private:
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> active_{false};
     std::mutex mutex_;
     std::thread worker_;
     std::vector<Piece> latest_queue_;
