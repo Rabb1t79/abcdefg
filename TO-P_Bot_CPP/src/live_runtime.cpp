@@ -595,6 +595,7 @@ int run_live_bot(const LiveConfig& config) {
             modules.release_all();
             running = false;
             recovery_latched = true;
+            (void)modules.lifecycle_signal(LifecycleSignal::RecoveryRequired);
             preplan_valid = false;
             preview_scanner.stop();
             continue;
