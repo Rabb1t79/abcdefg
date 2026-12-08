@@ -32,6 +32,8 @@ TOPBOT_MODULE_API int32_t topbot_movement_compile(
     const uint32_t hard_drop = std::clamp(config->hard_drop_hold_ms, 8u, 80u);
     const uint32_t normal_gap = std::min(config->inter_action_gap_ms, 80u);
     const uint32_t rotate_gap = std::min(config->rotation_gap_ms, 100u);
+    const uint32_t i_settle = std::min(config->post_rotation_settle_ms, 150u);
+    const uint32_t drop_settle = std::min(config->post_drop_settle_ms, 250u);
     uint32_t cursor = 0;
 
     if (intent->use_hold) {
@@ -45,17 +47,17 @@ TOPBOT_MODULE_API int32_t topbot_movement_compile(
         if (action > TOPBOT_KEY_ROTATE_CCW) return 1;
         const bool rotation = action == TOPBOT_KEY_ROTATE_CW ||
                               action == TOPBOT_KEY_ROTATE_CCW;
-        const uint32_t duration = (intent->piece_type == 0 && rotation)
-            ? i_rotate : normal_hold;
-        uint32_t gap = rotation ? rotate_gap : normal_gap;
-        if (rotation && intent->piece_type == 0)
-            gap = std::min(gap + config->post_drop_settle_ms, 150u);
+        const bool i_rotation = intent->piece_type == 0 && rotation;
+        const uint32_t duration = i_rotation ? i_rotate : normal_hold;
+        const uint32_t gap = rotation
+            ? std::min(rotate_gap + (i_rotation ? i_settle : 0u), 200u)
+            : normal_gap;
         pulses_out[cursor++] = TopbotInputPulse{action, duration, gap};
     }
 
     if (intent->append_hard_drop) {
         pulses_out[cursor++] = TopbotInputPulse{
-            TOPBOT_KEY_HARD_DROP, hard_drop, config->post_drop_settle_ms
+            TOPBOT_KEY_HARD_DROP, hard_drop, drop_settle
         };
     }
     *pulse_count_out = cursor;
