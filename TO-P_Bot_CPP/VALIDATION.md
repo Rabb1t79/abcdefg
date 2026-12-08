@@ -1,37 +1,40 @@
-# Validation report — Native C++ live runtime 0.2
+# Validation report — Native modular runtime
 
 Date: 2026-12-09
 
-## Local build and native checks
+## Existing core baseline
 
-- GCC 14.2 / CMake 3.31: production and local validation targets built successfully; CTest 1/1 passed; executable reported 68/68 native assertions passed.
-- GCC emitted one `-Wfree-nonheap-object` diagnostic in optimized `Planner::plan` around vector reserve/append; the build completed and tests passed. This warning should be reviewed on the MSVC build and not treated as a proven defect or dismissed without investigation.
-- Clang 17 and AddressSanitizer/UndefinedBehaviorSanitizer results were part of the prior v0.2 validation record; the current container rerun specifically confirmed the GCC build and CTest above.
+The native game model and planner had previously passed:
+- TOP evaluator differential cases: 1,500 / 1,500 exact matches.
+- Placement/SRS/BFS differential cases: 350 / 350 exact matches.
+- HOLD/Next planner differential cases: 60 / 60 exact matches.
+- Native assertion suite: 68 assertions passed.
 
-## Differential checks against the supplied Python v4 reference
+These checks validate the historical core algorithms; they do not validate the new asynchronous DLL runtime or real game behavior.
 
-| Area | Cases | Exact matches | Details |
-|---|---:|---:|---|
-| TOP evaluator | 1,500 | 1,500 | 250 random boards for each of six strategies; score and exported feature fields |
-| SRS/BFS placement enumeration | 350 | 350 | candidate count/order, rotation, x/y, last-rotation flag and action path |
-| HOLD/Next planner | 60 | 60 | root branch, HOLD decision, selected piece/placement, normal/HOLD scores and queue advancement |
+## Modular runtime implementation
 
-## Fixed planner examples
+The feature branch feat/tetris-native-modules-phase1 now contains four DLL targets:
+- TopBot.Input.dll
+- TopBot.Movement.dll
+- TopBot.Reflex.dll
+- TopBot.Lifecycle.dll
 
-- Empty HOLD: current T, Next `I O L Z ...`; normal score `-418`, HOLD score `-330`; choose HOLD, play I, store T, next queue begins with O.
-- Occupied HOLD: current J, HOLD I, Next `O I L Z ...`; normal score `-360`, HOLD score `-330`; choose exchange, play I, store J, queue still begins with O.
+The Host dynamically loads all four, validates ABI v1, submits movement batches asynchronously, drains ordered input events, and advances the internal predicted game state after sequence completion plus the post-drop settle interval. The Next preview is refreshed by a low-frequency background scanner. Ordinary movement and lock progression do not wait for screenshots.
 
-## Phase 2 vision/runtime checks
+## CI status
 
-- Synthetic board sampling and Next segmentation: passed.
-- Trusted Next[0] spawn trigger from one chromatic mino: passed.
-- Spawn offset inference and route revalidation: passed for the tested unique cases.
-- Low-chroma Ghost-like spawn pixel rejection: passed.
-- Queue prefix handling, foreground-loss abort, key-up cleanup and recovery latch: covered by local native tests / compile checks.
-- The Linux build compiles the full live control flow through non-Windows platform stubs; this does not validate GDI or SendInput on Windows.
+An earlier three-module snapshot passed hosted MSVC x64 build/package and Linux compile check in Actions run 48130770689. That run predates the Lifecycle DLL and is not evidence that the latest four-module branch builds.
 
-## Scope limits
+The latest four-module commits trigger the repository workflow TO-P Bot C++ Windows build. Check the branch Actions run for the exact commit before treating the latest artifact as built. A successful CI build is a compile/package check, not an in-game validation.
 
-The Windows-specific GDI/SendInput path passed hosted MSVC x64 build and artifact packaging in Actions run 48121352656. It has not yet been tested inside TO-P on Windows 10. The latest spawn-handoff/preplan/Ghost-shadow changes are compile-checked by that run, but still need live verification. Live gameplay can still expose capture-coordinate, title matching, color threshold, Ghost/HOLD preview, natural T-Spin lock or frame timing differences. Start from a fresh single-player game with an empty field. Passing synthetic tests does not prove live-game reliability or long-run stability.
+## Known limitations
 
-Repository policy keeps test sources, probes and differential fixtures under the ignored `.local/` directory; they are supplied only in the development ZIP and are intentionally absent from the tracked GitHub tree. This report records the local results from that development bundle.
+- Input.dll completion proves the Windows input sequence was submitted and released; it cannot prove the game processed every key.
+- predicted_game_points is computed by the rules model. The actual game HUD score is not read yet.
+- The Host model advances on the validated input sequence plus configured settle timing. Without an independent game-side state API or board auditor, a missed input may cause model/game divergence.
+- The low-frequency Next scanner remains screen-based because no verified native queue interface is available. It does not gate individual movements or locks.
+- The current basic phase uses direct horizontal/rotation routes followed by hard drop. Advanced natural-lock/T-Spin timing and complex soft-drop routes are not part of this first modular implementation.
+- Real Windows 10 TO-P testing is still required for input acceptance, I-piece rotations, HOLD behavior, gravity timing, score agreement and short-run stability.
+
+Use a fresh single-player game with an empty field and empty HOLD for the first supervised test. Keep the Python v4 baseline as fallback.
