@@ -1,7 +1,15 @@
 #include "topbot/module_api.h"
 
+#include <chrono>
 #include <cstdint>
 #include <new>
+
+namespace {
+uint64_t monotonic_ms() noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
 
 struct TopbotReflex {
     uint32_t state{TOPBOT_REFLEX_IDLE};
@@ -43,7 +51,7 @@ TOPBOT_MODULE_API int32_t topbot_reflex_begin(TopbotReflex* reflex,
     reflex->state = TOPBOT_REFLEX_WAITING_ACCEPT;
     reflex->command_id = command_id;
     reflex->state_version = state_version;
-    reflex->deadline_ms = 0;
+    reflex->deadline_ms = monotonic_ms() + timeout_ms;
     reflex->expected_pulses = expected_pulses;
     reflex->down_count = 0;
     reflex->up_count = 0;
@@ -56,6 +64,11 @@ TOPBOT_MODULE_API int32_t topbot_reflex_consume_input_event(
     TopbotReflex* reflex, const TopbotInputEvent* event) {
     if (!reflex || !event || event->struct_size < sizeof(TopbotInputEvent) ||
         event->command_id != reflex->command_id) return 1;
+    if (event->platform_error != 0) {
+        reflex->state = TOPBOT_REFLEX_FAILED;
+        reflex->key_is_down = false;
+        return 0;
+    }
 
     switch (event->type) {
     case TOPBOT_INPUT_ACCEPTED:
@@ -116,13 +129,10 @@ TOPBOT_MODULE_API uint32_t topbot_reflex_tick(TopbotReflex* reflex,
 TOPBOT_MODULE_API uint32_t topbot_reflex_state(const TopbotReflex* reflex) {
     return reflex ? reflex->state : TOPBOT_REFLEX_FAILED;
 }
-
 TOPBOT_MODULE_API uint64_t topbot_reflex_state_version(const TopbotReflex* reflex) {
     return reflex ? reflex->state_version : 0;
 }
-
 TOPBOT_MODULE_API uint64_t topbot_reflex_command_id(const TopbotReflex* reflex) {
     return reflex ? reflex->command_id : 0;
 }
-
 } // extern "C"
