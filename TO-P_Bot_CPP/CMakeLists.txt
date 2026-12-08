@@ -68,10 +68,10 @@ set_target_properties(topbot_lifecycle PROPERTIES OUTPUT_NAME "TopBot.Lifecycle"
 
 add_executable(topbot_live src/live_main.cpp)
 target_link_libraries(topbot_live PRIVATE topbot_core)
-add_dependencies(topbot_live topbot_input topbot_movement topbot_reflex)
+add_dependencies(topbot_live topbot_input topbot_movement topbot_reflex topbot_lifecycle)
 
 if(WIN32)
-    foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex)
+    foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex topbot_lifecycle)
         add_custom_command(TARGET topbot_live POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_FILE:${module_target}>
