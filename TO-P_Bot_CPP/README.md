@@ -1,89 +1,68 @@
-# TO-P Bot — Native C++ migration (Phase 2)
+# TO-P Bot — Native modular runtime
 
-This is a standalone C++17 project inside the `Rabb1t79/abcdefg` repository. It migrates the user's Python TO-P bot into a typed, multi-module native Windows application. Phase 2 adds the first Windows live runtime: GDI window capture, board/Next recognition, SendInput actions, HOLD and Next-driven lock handoff. It is an initial live integration, not yet a validated replacement for the Python baseline.
+This is a Windows C++17 TO-P bot focused first on reliable basic play: move, rotate, HOLD, hard-drop, keep its internal board continuous, and earn ordinary line-clear game points. Advanced Tetris techniques and deeper search are deliberately not the focus of this runtime milestone.
 
-## Included capabilities
+The live executable loads four independent native DLLs from the same directory:
 
-- Fixed-size 10x22 bitboard and typed current/Next/HOLD state.
-- Seven tetromino masks, the current bot's SRS/I kick tables, reachable-placement BFS and direct-harddrop route search.
-- Lock, line-clear, current bot's T-Spin corner test, B2B/Combo bookkeeping.
-- Port of the recovered TOP Lua feature extraction and scoring functions.
-- Beam planner with v4 HOLD semantics: empty HOLD stores current and consumes Next[0]; occupied HOLD swaps without advancing Next.
-- Versioned authoritative state manager. Vision is evidence and never overwrites the board automatically.
-- Version-checked plans, guarded handoff state machine and explicit recovery acceptance.
-- Structured JSON-lines diagnostics with board version and board hash.
-- Win32 SendInput adapter, including C for HOLD and Space for hard drop.
-- GDI BitBlt capture of the visible game client area.
-- Python v4 reference-layout board sampling and Next row-run/color recognition.
-- Trusted Next[0] single-cell spawn detection; the first mino's sampled color must agree with Next[0], but never overrides the preview type.
-- The handoff comparison filters only the model-predicted landing-shadow cells for this expected piece, and only from a temporary screenshot copy.
-- Inferred spawn-row offset is carried into route planning; routes are revalidated from the observed start state.
-- Win32 F8/F9/F10 hotkeys, foreground checks and best-effort key-up cleanup.
-- Detached next-piece preplanning is now marked valid and consumed when ready. If the piece has naturally fallen, the original target is kept when a direct-harddrop route can be revalidated from the observed position.
-- Two-phase lock handoff: the predicted state commits only after the trusted next spawn is observed.
-- Bounded capture/spawn deadlines and latched recovery pause; uncertain state cannot be resumed with stale data.
+- **TopBot.Input.dll** — keyboard input ownership. One worker serializes key-down, hold, key-up, cancellation and completion events.
+- **TopBot.Movement.dll** — movement skills. It turns a validated placement route into timed input pulses, with longer timing for I-piece rotations and a post-drop settle interval.
+- **TopBot.Reflex.dll** — brainstem. It validates command IDs, pulse ordering, key-down/key-up pairing and execution deadlines.
+- **TopBot.Lifecycle.dll** — heart. It owns the session lifecycle state and watchdog heartbeat, and latches recovery if the Host stops making progress.
 
-## Important limitations
+topbot_live.exe is the lifecycle composition root. It owns the authoritative game model, the current planner, the module instances and the handoff between pieces. Cross-DLL communication uses a versioned C ABI with fixed-width POD records; C++ containers, strings and exceptions never cross the boundary.
 
-- Start from a fresh single-player game with an empty board. Mid-game attach is not implemented.
-- HOLD is assumed empty unless supplied with `--hold I` (or another piece); HOLD-box visual recognition is not yet implemented.
-- Ghost filtering is limited to the expected piece's projected landing shadow at handoff. Full-field Ghost suppression and animation-aware pixel classification remain incomplete. Visual data cannot overwrite the authoritative model; uncertain observations still cause a safe pause.
-- Complex soft-drop recovery routes are not executed in this phase; they are rejected before input. T-Spin natural-lock timing still needs live verification.
-- A visible-board mismatch above the configured threshold pauses before state commit. This is a safety gate, not automatic recovery.
-- The Windows GDI/SendInput path passed hosted MSVC x64 build and artifact packaging (Actions run 48121352656). It has not yet been tested inside TO-P on Windows 10.
-- No claim is made that all of TOP's private native orientation tables or T-Spin mini/kick nuances have been recovered.
-- This is not yet a drop-in replacement for `bot.py`.
+## Runtime behavior
+
+1. The initial game bootstrap reads the first active-piece color and the Next preview from the visible game window. Start from a fresh single-player game with an empty field and empty HOLD.
+2. The Next preview is refreshed by a low-frequency background scanner. It only extends a trusted queue prefix; it never changes the active piece, the board or the result of a placement.
+3. The planner calculates and rule-validates a target route. Movement compiles it into key pulses.
+4. Input runs the complete pulse sequence on its worker thread. The Host stays responsive and computes the next plan concurrently.
+5. Reflex checks the ordered input events and the deadline. When the hard-drop pulse, key release and post-drop settle interval have completed, the Host commits the predicted model transition and advances the state version.
+6. Lifecycle monitors the Host heartbeat. A timeout or uncertain input result cancels further execution and latches recovery.
+
+The normal action loop is **not gated by a screenshot after every movement or lock**. F8 remains an explicit manual vision dump. The background Next scanner still uses GDI capture to read the queue because the game does not expose a verified native queue interface in this project.
+
+## Important truth about confirmation and score
+
+Input.dll completion proves that Windows accepted the requested key-down/key-up events and that the module completed its timing sequence. It does **not** prove that the game processed every key or that a piece visibly locked.
+
+For that reason the Host records **predicted_lock_committed**, not **lock_confirmed**. It advances the authoritative internal model from the validated game rules and clearly labels the result as a prediction. There is not yet a verified in-game state API or a trustworthy continuous board auditor. A missed game input can therefore cause model/game divergence; this version is suitable for short, supervised tests, not unattended long games.
+
+The score shown in runtime logs is **predicted_game_points**, calculated by the current transition model from line clears, combo and B2B state. It is **not** a read of the game's HUD score. **planner_score** is a separate internal placement evaluation and is never presented as the game score.
+
+## Current capabilities and limits
+
+- Typed 10x22 bitboard, seven tetromino shapes, SRS/I kick tables, reachability search and direct-hard-drop route verification.
+- Existing planner and HOLD/Next semantics remain in the C++ core. The advanced planner is not yet a separate DLL.
+- The first active piece is visually bootstrapped; later pieces come from the trusted Next queue.
+- HOLD state defaults to empty. Use --hold I only when the game begins with I already in HOLD.
+- Mid-game attach, automated HOLD-box reading, full-field Ghost filtering, continuous board auditing and exact game-HUD score reading are not implemented.
+- The route controller uses modelled spawn coordinates after the initial piece. Gravity-level calibration and long-run timing still need in-game validation.
+- Python v4 remains a reference and fallback. Its board/Next recognition is not a runtime dependency.
 
 ## Build
 
-Requires CMake 3.20+ and a C++17 compiler. On Windows, use the repository's **TO-P Bot C++ Windows build** workflow to build with hosted MSVC and download the `TO-P_Bot_CPP_Windows_x64` artifact.
+Requires CMake 3.20+ and a C++17 compiler. The repository's **TO-P Bot C++ Windows build** workflow builds and packages the host and four DLLs into **TO-P_Bot_CPP_Windows_x64**.
 
-Local production build:
+Keep these files together when running:
 
-```powershell
-cmake -S TO-P_Bot_CPP -B build -A x64 -DTOPBOT_BUILD_TESTS=OFF
-cmake --build build --config Release --parallel
-.\build\Release\topbot_cli.exe --demo
-```
+- topbot_live.exe
+- TopBot.Input.dll
+- TopBot.Movement.dll
+- TopBot.Reflex.dll
+- TopBot.Lifecycle.dll
 
-On Linux/macOS, CMake builds the portable core and a live executable stub for compile checking. Actual window capture and input require Windows.
+topbot_cli.exe is the offline demo. On Linux/macOS, CMake builds the portable core and shared-module compile stubs; actual GDI capture and keyboard input require Windows.
 
-## Local-only validation
+## Source layout
 
-The repository's `AGENTS.md` requires tests, fixtures, smoke programs and differential probes to remain in the ignored `.local/` area. They are included in the development ZIP but intentionally not committed to the repository. With the development ZIP extracted, run:
+- include/topbot/module_api.h — versioned C ABI contract shared by the DLLs and Host.
+- modules/input/input.cpp — asynchronous keyboard input owner.
+- modules/movement/movement.cpp — placement route to timed movement pulses.
+- modules/reflex/reflex.cpp — command/event sequencing and deadline state machine.
+- modules/lifecycle/lifecycle.cpp — session lifecycle and watchdog heartbeat.
+- src/module_runtime.cpp — Host-side DLL loader and C ABI adapter.
+- src/live_runtime.cpp — Host event loop, bootstrap, queue feed, plan scheduling and predicted-state handoff.
+- src/rules.cpp, src/planner.cpp, src/state_manager.cpp — game model, route validation and authoritative state.
 
-```powershell
-cmake -S . -B build -A x64 -DTOPBOT_BUILD_TESTS=ON -DTOPBOT_BUILD_VALIDATION_TOOLS=ON
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
-py .local/tools/differential_eval.py --probe build/Release/topbot_eval_probe.exe --cases-per-strategy 250
-py .local/tools/differential_placements.py --probe build/Release/topbot_placement_probe.exe --cases 350
-py .local/tools/differential_planner.py --probe build/Release/topbot_planner_probe.exe --cases 60
-```
-
-The local validation run recorded exact matches for 1,500 evaluator cases, 350 placement cases and 60 HOLD/Next planner cases, with 68 native assertions passing. These are algorithm and synthetic tests, not proof of long-run live-game stability.
-
-## Architecture
-
-- `include/topbot/types.hpp`: closed enums and fixed-size domain types.
-- `src/board.cpp`: bitboard operations and line clearing.
-- `src/rules.cpp`: piece geometry, SRS, reachability, lock and transition rules.
-- `src/evaluator.cpp`: TOP Lua-derived evaluator and legacy heuristic.
-- `src/planner.cpp`: beam search and HOLD/queue semantics.
-- `src/state_manager.cpp`: sole owner of authoritative game state; observations are evidence only.
-- `src/pipeline.cpp`: validated handoff state machine with version checks.
-- `src/diagnostics.cpp`: structured diagnostic events.
-- `platform/win32/win32_input.cpp`: Win32 keyboard injection.
-- `platform/win32/win32_capture.cpp`: window discovery, foreground control and GDI client-area capture.
-- `src/vision.cpp`: board and Next recognition using Python v4 reference geometry and thresholds.
-- `src/live_runtime.cpp`: bounded live loop, spawn handoff, preplanning and two-phase lock commit.
-
-## References and migration status
-
-The development ZIP keeps Python baselines and recovered Lua reference material under the ignored `.local/reference/` directory. They are not runtime dependencies and are intentionally not published in this repository folder.
-
-- Phase 1: native rules, evaluator, planner, state and pipeline core — implemented and locally cross-checked.
-- Phase 2: GDI capture, board/Next recognition, Win32 input and first live handoff — implemented; Windows build and TO-P live validation pending.
-- Next: test first-piece bootstrap, preplan consumption, Ghost-aware handoff, input timing, HOLD, recovery latch and false-positive handling on Windows 10.
-
-Keep the Python version as a fallback until the C++ live version has passed real gameplay and soak testing.
+See MODULE_ARCHITECTURE.md for module responsibilities and state transitions.
