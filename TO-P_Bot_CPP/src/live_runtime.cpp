@@ -130,7 +130,7 @@ public:
             try {
                 Win32WindowCapture capture(title_token);
                 std::string error;
-                if (!capture.locate(&error)) return;
+                if (!capture.locate(&error)) { active_.store(false); return; }
                 BoardRecognizer recognizer;
                 while (!stop_requested_.load()) {
                     Frame frame;
