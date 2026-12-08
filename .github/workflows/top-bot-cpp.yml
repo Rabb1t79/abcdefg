@@ -22,13 +22,16 @@ jobs:
       - name: Configure
         run: cmake -S TO-P_Bot_CPP -B build/topbot -A x64 -DTOPBOT_BUILD_TESTS=OFF -DTOPBOT_BUILD_VALIDATION_TOOLS=OFF
       - name: Build
-        run: cmake --build build/topbot --config Release --parallel --target topbot_live topbot_cli
+        run: cmake --build build/topbot --config Release --parallel --target topbot_live topbot_cli topbot_input topbot_movement topbot_reflex
       - name: Package binaries
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build/topbot/Release/topbot_live.exe dist/
           Copy-Item build/topbot/Release/topbot_cli.exe dist/
+          Copy-Item build/topbot/Release/TopBot.Input.dll dist/
+          Copy-Item build/topbot/Release/TopBot.Movement.dll dist/
+          Copy-Item build/topbot/Release/TopBot.Reflex.dll dist/
           Copy-Item TO-P_Bot_CPP/README.md dist/README.txt
           Compress-Archive -Path dist/* -DestinationPath TO-P_Bot_CPP_Windows_x64.zip -Force
       - uses: actions/upload-artifact@v4
@@ -44,4 +47,4 @@ jobs:
       - name: Configure
         run: cmake -S TO-P_Bot_CPP -B build/topbot -DTOPBOT_BUILD_TESTS=OFF -DTOPBOT_BUILD_VALIDATION_TOOLS=OFF
       - name: Build
-        run: cmake --build build/topbot --parallel --target topbot_live topbot_cli
+        run: cmake --build build/topbot --parallel --target topbot_live topbot_cli topbot_input topbot_movement topbot_reflex
