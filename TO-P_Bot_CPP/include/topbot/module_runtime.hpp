@@ -29,6 +29,14 @@ struct ModuleTiming {
     std::uint32_t post_drop_settle_ms{90};
 };
 
+enum class LifecycleSignal : std::uint32_t {
+    Start,
+    Pause,
+    RecoveryRequired,
+    BeginShutdown,
+    FinishShutdown
+};
+
 struct ModulePollResult {
     ModuleExecutionState state{ModuleExecutionState::Idle};
     std::uint32_t events_processed{0};
@@ -52,6 +60,9 @@ public:
     ModulePollResult poll();
     void cancel() noexcept;
     void release_all() noexcept;
+    void heartbeat() noexcept;
+    bool lifecycle_signal(LifecycleSignal signal, std::string* error = nullptr) noexcept;
+    bool lifecycle_recovery_required() const noexcept;
     bool loaded() const noexcept;
     ModuleExecutionState state() const noexcept;
 
