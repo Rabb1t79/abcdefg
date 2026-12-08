@@ -354,6 +354,17 @@ int run_live_bot(const LiveConfig& config) {
                 observed_settled.rows[static_cast<std::size_t>(cell.y)] &=
                     static_cast<std::uint16_t>(~(1u << cell.x));
             }
+            int ghost_cells_filtered = 0;
+            for (const auto cell : spawn->projected_ghost_cells) {
+                if (cell.y < kHiddenRows || cell.y >= kBoardHeight) continue;
+                const auto bit = static_cast<std::uint16_t>(1u << cell.x);
+                if ((observed_settled.rows[static_cast<std::size_t>(cell.y)] & bit) != 0 &&
+                    !pending_next_state->board.occupied(cell.x, cell.y)) {
+                    observed_settled.rows[static_cast<std::size_t>(cell.y)] &=
+                        static_cast<std::uint16_t>(~bit);
+                    ++ghost_cells_filtered;
+                }
+            }
             const auto visual_difference = compare_visible_boards(
                 pending_next_state->board, observed_settled);
             const int mismatch_total = visual_difference.missing_cells + visual_difference.added_cells;
@@ -398,7 +409,8 @@ int run_live_bot(const LiveConfig& config) {
             diagnostics.event("lock_committed", committed,
                 plan_description(*pending_lock_plan) + " visual_missing=" +
                 std::to_string(visual_difference.missing_cells) + " visual_added=" +
-                std::to_string(visual_difference.added_cells));
+                std::to_string(visual_difference.added_cells) + " ghost_filtered=" +
+                std::to_string(ghost_cells_filtered));
             pending_lock_plan.reset();
             pending_next_state.reset();
             waiting_for_spawn = false;
@@ -446,13 +458,10 @@ int run_live_bot(const LiveConfig& config) {
             diagnostics.event("stale_preplan", game_state, "preplan version or root piece mismatch; discarded");
             selected_plan.reset();
         }
-        // A preplan is rooted at the nominal spawn point. If the first visible
-        // mino shows that gravity has already advanced the piece, recompute from
-        // the inferred live spawn state so the chosen placement remains reachable.
-        const bool spawn_state_matches_default = !current_spawn_state ||
-            (current_spawn_state->rotation == 0 && current_spawn_state->x == kSpawnX &&
-             current_spawn_state->y == kSpawnY && !current_spawn_state->last_action_rotation);
-        if (!selected_plan || !spawn_state_matches_default)
+        // Keep a ready preplan even when gravity has advanced the piece.
+        // The route is revalidated below from the observed live spawn state;
+        // only an unreachable target forces a fresh search.
+        if (!selected_plan)
             selected_plan = planner.plan(game_state, current_spawn_state);
         if (!selected_plan) {
             std::cout << "No legal plan for current state; paused. Board hash=" << game_state.board.hash() << "\n";
@@ -504,8 +513,13 @@ int run_live_bot(const LiveConfig& config) {
         // Compute the following plan concurrently with the current action route.
         const GameState predicted_next = future_state_after(game_state, plan);
         preplan_valid = false;
-        if (predicted_next.current_piece && !predicted_next.next_queue.empty())
+        if (predicted_next.current_piece) {
             launch_preplan(preplan_future, predicted_next, search_config);
+            preplan_valid = true;
+            diagnostics.event("preplan_started", game_state,
+                "target_version=" + std::to_string(predicted_next.version) +
+                " next=" + std::string(1, to_char(*predicted_next.current_piece)));
+        }
 
         if (!capture.is_foreground() && !capture.bring_to_front(&error)) {
             diagnostics.event("foreground_lost", game_state, error);

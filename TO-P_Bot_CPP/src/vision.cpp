@@ -237,37 +237,36 @@ std::optional<Piece> BoardRecognizer::identify_initial_piece_by_color(const Fram
 
 std::optional<SpawnDetection> BoardRecognizer::detect_trusted_spawn(
     const Frame& frame, const Board& observed, const Board& expected_settled, Piece expected_piece) const {
-    std::vector<Point> extras;
-    for (int y = kHiddenRows; y <= config_.spawn_max_row; ++y) {
-        for (int x = 2; x <= 7; ++x) {
-            const Point p{x, y};
-            if (is_piece_cell(observed, expected_settled, p)) extras.push_back(p);
-        }
-    }
-    if (extras.empty()) return std::nullopt;
-
+    if (!frame.valid()) return std::nullopt;
     std::optional<SpawnDetection> best;
     for (int offset = 0; offset <= config_.spawn_max_offset; ++offset) {
         SpawnDetection candidate;
         candidate.state = PieceState{expected_piece, 0, kSpawnX, kSpawnY + offset, false};
+        if (!fits(expected_settled, expected_piece, 0, candidate.state.x, candidate.state.y))
+            continue;
         for (const auto local : shape(expected_piece, 0)) {
-            const Point absolute{kSpawnX + local.x, kSpawnY + offset + local.y};
-            if (absolute.y > config_.spawn_max_row) continue;
-            if (std::find(extras.begin(), extras.end(), absolute) != extras.end()) {
-                // Next[0] remains the authority for the piece type. Pixel chroma
-                // is only a guard against treating a pale Ghost/overlay pixel as
-                // the first spawned mino; it never selects a different type.
-                const auto rgb = sample_board_cell(frame, absolute);
-                if (!rgb) continue;
-                const int high = std::max({rgb->r, rgb->g, rgb->b});
-                const int low = std::min({rgb->r, rgb->g, rgb->b});
-                if (high <= config_.board_brightness_threshold ||
-                    high - low < config_.queue_min_chroma) continue;
-                candidate.observed_piece_cells.push_back(absolute);
-            }
+            const Point absolute{kSpawnX + local.x, candidate.state.y + local.y};
+            if (absolute.y > config_.spawn_max_row ||
+                !is_piece_cell(observed, expected_settled, absolute)) continue;
+            const auto rgb = sample_board_cell(frame, absolute);
+            if (!rgb) continue;
+            // Next[0] owns the piece type; the first visible mino's color confirms it.
+            const auto observed_color = classify_color(*rgb);
+            if (!observed_color || *observed_color != expected_piece) continue;
+            candidate.observed_piece_cells.push_back(absolute);
         }
         candidate.matched_cells = static_cast<int>(candidate.observed_piece_cells.size());
         if (candidate.matched_cells == 0) continue;
+        // Predict this piece's Ghost landing cells from the authoritative board.
+        int ghost_y = candidate.state.y;
+        while (fits(expected_settled, expected_piece, 0, candidate.state.x, ghost_y + 1))
+            ++ghost_y;
+        for (const auto local : shape(expected_piece, 0)) {
+            const Point ghost{kSpawnX + local.x, ghost_y + local.y};
+            if (ghost.y >= kHiddenRows && ghost.y < kBoardHeight &&
+                !expected_settled.occupied(ghost.x, ghost.y))
+                candidate.projected_ghost_cells.push_back(ghost);
+        }
         if (!best || candidate.matched_cells > best->matched_cells ||
             (candidate.matched_cells == best->matched_cells && candidate.state.y < best->state.y))
             best = std::move(candidate);

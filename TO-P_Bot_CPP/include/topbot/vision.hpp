@@ -51,6 +51,8 @@ struct VisionConfig {
 struct SpawnDetection {
     PieceState state{};
     std::vector<Point> observed_piece_cells;
+    // Model-derived landing shadow for trusted Next[0]; used only in visual comparison.
+    std::vector<Point> projected_ghost_cells;
     int matched_cells{};
 };
 
