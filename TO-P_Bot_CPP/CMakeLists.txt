@@ -47,15 +47,15 @@ add_library(topbot_movement SHARED modules/movement/movement.cpp)
 add_library(topbot_reflex SHARED modules/reflex/reflex.cpp)
 
 foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex)
-    target_include_directories(\${module_target} PRIVATE \${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_features(\${module_target} PRIVATE cxx_std_17)
-    target_compile_definitions(\${module_target} PRIVATE TOPBOT_MODULE_BUILD)
-    target_link_libraries(\${module_target} PRIVATE Threads::Threads)
-    set_target_properties(\${module_target} PROPERTIES CXX_EXTENSIONS OFF PREFIX "")
+    target_include_directories(${module_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(${module_target} PRIVATE cxx_std_17)
+    target_compile_definitions(${module_target} PRIVATE TOPBOT_MODULE_BUILD)
+    target_link_libraries(${module_target} PRIVATE Threads::Threads)
+    set_target_properties(${module_target} PROPERTIES CXX_EXTENSIONS OFF PREFIX "")
     if(MSVC)
-        target_compile_options(\${module_target} PRIVATE /W4 /permissive- /EHsc)
+        target_compile_options(${module_target} PRIVATE /W4 /permissive- /EHsc)
     else()
-        target_compile_options(\${module_target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+        target_compile_options(${module_target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     endif()
 endforeach()
 
@@ -70,8 +70,8 @@ add_dependencies(topbot_live topbot_input topbot_movement topbot_reflex)
 if(WIN32)
     foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex)
         add_custom_command(TARGET topbot_live POST_BUILD
-            COMMAND \${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:\${module_target}>
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:${module_target}>
                 $<TARGET_FILE_DIR:topbot_live>
         )
     endforeach()
