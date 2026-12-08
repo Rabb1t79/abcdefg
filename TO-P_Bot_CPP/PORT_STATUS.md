@@ -20,16 +20,18 @@
 - [x] Trusted Next[0] single-cell spawn detection and spawn-row inference.
 - [x] Win32 F8/F9/F10 controls and SendInput actions (left/right/rotate/soft drop/HOLD/hard drop).
 - [x] Detached next-plan worker and two-phase lock handoff.
+- [x] Fixed preplan consumption: ready worker results are now eligible for the spawn handoff; target routes are revalidated from the observed spawn position.
 - [x] Direct-harddrop route revalidation, foreground checks and key-up cleanup.
 - [x] Recovery latch and JSONL diagnostics.
 - [x] Linux compile-check and synthetic vision tests.
 
 ## Still pending
 
-- [ ] Hosted Windows MSVC build and Windows 10 runtime validation.
+- [x] Hosted Windows MSVC x64 build and packaging succeeded (Actions run 48121352656); Windows 10 in-game validation remains pending.
 - [ ] Mid-game attach and initial board/HOLD reconstruction.
 - [ ] HOLD-box visual recognition.
-- [ ] Robust Ghost/animation filtering.
+- [x] Current expected piece's projected Ghost landing cells are filtered from a temporary handoff comparison copy.
+- [ ] Full-field Ghost/animation filtering beyond the current expected piece's projected landing shadow.
 - [ ] Live T-Spin natural-lock and complex soft-drop route verification.
 - [ ] 100/300/1,000-piece soak runs and replay-based mismatch diagnosis.
 

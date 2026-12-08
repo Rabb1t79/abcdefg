@@ -15,20 +15,22 @@ This is a standalone C++17 project inside the `Rabb1t79/abcdefg` repository. It 
 - Win32 SendInput adapter, including C for HOLD and Space for hard drop.
 - GDI BitBlt capture of the visible game client area.
 - Python v4 reference-layout board sampling and Next row-run/color recognition.
-- Trusted Next[0] single-cell spawn detection; color confirms the visible mino but does not override the preview type.
+- Trusted Next[0] single-cell spawn detection; the first mino's sampled color must agree with Next[0], but never overrides the preview type.
+- The handoff comparison filters only the model-predicted landing-shadow cells for this expected piece, and only from a temporary screenshot copy.
 - Inferred spawn-row offset is carried into route planning; routes are revalidated from the observed start state.
 - Win32 F8/F9/F10 hotkeys, foreground checks and best-effort key-up cleanup.
-- Detached next-piece preplanning and two-phase lock handoff: the predicted state commits only after the trusted next spawn is observed.
+- Detached next-piece preplanning is now marked valid and consumed when ready. If the piece has naturally fallen, the original target is kept when a direct-harddrop route can be revalidated from the observed position.
+- Two-phase lock handoff: the predicted state commits only after the trusted next spawn is observed.
 - Bounded capture/spawn deadlines and latched recovery pause; uncertain state cannot be resumed with stale data.
 
 ## Important limitations
 
 - Start from a fresh single-player game with an empty board. Mid-game attach is not implemented.
 - HOLD is assumed empty unless supplied with `--hold I` (or another piece); HOLD-box visual recognition is not yet implemented.
-- Ghost suppression and animation-aware pixel classification are incomplete. Visual data cannot overwrite the authoritative model, but false spawn pixels may still cause a mismatch or safe timeout.
+- Ghost filtering is limited to the expected piece's projected landing shadow at handoff. Full-field Ghost suppression and animation-aware pixel classification remain incomplete. Visual data cannot overwrite the authoritative model; uncertain observations still cause a safe pause.
 - Complex soft-drop recovery routes are not executed in this phase; they are rejected before input. T-Spin natural-lock timing still needs live verification.
 - A visible-board mismatch above the configured threshold pauses before state commit. This is a safety gate, not automatic recovery.
-- The Windows GDI/SendInput path has not yet been built by hosted MSVC or tested inside TO-P on Windows 10. The repository workflow performs the Windows build; the user must still validate it in-game.
+- The Windows GDI/SendInput path passed hosted MSVC x64 build and artifact packaging (Actions run 48121352656). It has not yet been tested inside TO-P on Windows 10.
 - No claim is made that all of TOP's private native orientation tables or T-Spin mini/kick nuances have been recovered.
 - This is not yet a drop-in replacement for `bot.py`.
 
@@ -82,6 +84,6 @@ The development ZIP keeps Python baselines and recovered Lua reference material 
 
 - Phase 1: native rules, evaluator, planner, state and pipeline core — implemented and locally cross-checked.
 - Phase 2: GDI capture, board/Next recognition, Win32 input and first live handoff — implemented; Windows build and TO-P live validation pending.
-- Next: run the repository's Windows Actions build, then test first-piece bootstrap, spawn handoff, input timing, HOLD, recovery latch and false-positive handling on Windows 10.
+- Next: test first-piece bootstrap, preplan consumption, Ghost-aware handoff, input timing, HOLD, recovery latch and false-positive handling on Windows 10.
 
 Keep the Python version as a fallback until the C++ live version has passed real gameplay and soak testing.

@@ -32,6 +32,6 @@ Date: 2026-12-09
 
 ## Scope limits
 
-The Windows-specific GDI/SendInput path has not yet been built by hosted MSVC or tested inside TO-P on Windows 10. Live gameplay can still expose capture-coordinate, title matching, color threshold, Ghost/HOLD preview, natural T-Spin lock or frame timing differences. Start from a fresh single-player game with an empty field. Passing synthetic tests does not prove live-game reliability or long-run stability.
+The Windows-specific GDI/SendInput path passed hosted MSVC x64 build and artifact packaging in Actions run 48121352656. It has not yet been tested inside TO-P on Windows 10. The latest spawn-handoff/preplan/Ghost-shadow changes are compile-checked by that run, but still need live verification. Live gameplay can still expose capture-coordinate, title matching, color threshold, Ghost/HOLD preview, natural T-Spin lock or frame timing differences. Start from a fresh single-player game with an empty field. Passing synthetic tests does not prove live-game reliability or long-run stability.
 
 Repository policy keeps test sources, probes and differential fixtures under the ignored `.local/` directory; they are supplied only in the development ZIP and are intentionally absent from the tracked GitHub tree. This report records the local results from that development bundle.
