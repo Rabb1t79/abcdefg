@@ -213,7 +213,16 @@ std::optional<Plan> Planner::plan(const GameState& game,std::optional<PieceState
                            true,comparable_depth,config_.beam_width,std::nullopt,config_,true);
 
     if(!normal && !held) return std::nullopt;
-    const int threshold=config_.hold_min_diff.value_or(strategy_settings(config_.strategy).hold_min_diff);
+    int threshold=config_.hold_min_diff.value_or(strategy_settings(config_.strategy).hold_min_diff);
+    if (normal && held) {
+        // Prefer the current piece when it already clears lines. HOLD must
+        // recover that immediate scoring opportunity before its look-ahead
+        // score is allowed to replace the direct placement.
+        const int lost_lines = std::max(
+            0, normal->first.transition.lines_cleared -
+               held->first.transition.lines_cleared);
+        threshold += lost_lines * 750;
+    }
     bool choose_hold=false;
     const BranchResult* chosen=nullptr;
     if(!normal) { choose_hold=true; chosen=&*held; }
