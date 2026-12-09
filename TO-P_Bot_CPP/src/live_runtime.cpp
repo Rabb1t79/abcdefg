@@ -337,6 +337,7 @@ int run_live_bot(const LiveConfig& config) {
     bool hold_used_for_piece = false;
     bool input_inflight = false;
     bool verification_pending = false;
+    bool verification_overrun_latched = false;
     std::optional<StateManager> manager;
     std::optional<Plan> active_plan;
     std::optional<GameState> expected_after_lock;
@@ -350,6 +351,7 @@ int run_live_bot(const LiveConfig& config) {
     std::uint64_t verification_step = 0;
     std::uint64_t last_preview_warning_version = 0;
     int no_motion_samples = 0;
+    Action last_verified_action = Action::Left;
     std::uint32_t horizontal_tap_ms = base_timing.default_hold_ms;
     std::uint32_t rotation_tap_ms = std::max<std::uint32_t>(20, base_timing.default_hold_ms);
     std::uint32_t hold_tap_ms = base_timing.hold_key_ms;
@@ -632,14 +634,20 @@ int run_live_bot(const LiveConfig& config) {
             }
 
             const Action completed_action = *pending_action;
+            last_verified_action = completed_action;
             const PieceState before = pending_before_state.value_or(*detected);
             detected->last_action_rotation =
                 completed_action == Action::RotateCW || completed_action == Action::RotateCCW;
 
-            const bool unchanged =
-                detected->x == before.x && detected->y == before.y &&
-                detected->rotation == before.rotation;
-            if (unchanged && completed_action != Action::Hold) {
+            // Gravity may advance y between input and capture. Decide whether
+            // the requested primitive took effect using its own coordinate:
+            // x for horizontal movement, rotation for rotation.
+            const bool no_effect =
+                ((completed_action == Action::Left || completed_action == Action::Right) &&
+                 detected->x == before.x) ||
+                ((completed_action == Action::RotateCW || completed_action == Action::RotateCCW) &&
+                 detected->rotation == before.rotation);
+            if (no_effect && completed_action != Action::Hold) {
                 ++no_motion_samples;
                 if (no_motion_samples < 2) {
                     calibration_trace.write(calibration_record(
@@ -671,14 +679,40 @@ int run_live_bot(const LiveConfig& config) {
             }
 
             active_piece_state = *detected;
-            const char* result = unchanged ? "stationary_calibrated" :
-                (completed_action == Action::Hold ? "hold_switch_verified" : "position_verified");
+
+            // Include route correction in the same measured verification cycle.
+            const auto route_begin = Clock::now();
+            verified_route_after_sample = harddrop_route(
+                manager->state().board, active_plan->action_piece,
+                *active_piece_state, active_plan->placement);
+            const auto route_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - route_begin).count();
+            const auto total_verify_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - check_begin).count();
+            if (total_verify_us > 10000) {
+                calibration_trace.write(calibration_record(
+                    verification_step, completed_action, "budget_overrun_route_replan",
+                    &*active_piece_state, total_verify_us, observed_board));
+                verified_route_after_sample.reset();
+                verified_route_ready = false;
+                verification_overrun_latched = true;
+                pending_action.reset();
+                pending_before_state.reset();
+                verification_pending = false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            verified_route_ready = true;
+
+            const char* result = completed_action == Action::Hold ? "hold_switch_verified" :
+                (no_effect ? "stationary_calibrated" : "position_verified");
             calibration_trace.write(calibration_record(
                 verification_step, completed_action, result,
-                &*active_piece_state, elapsed_us, observed_board));
-            diagnostics.event(completed_action == Action::Hold ? "hold_switch_verified" : "movement_position_verified",
-                manager->state(),
-                "action=" + to_string(completed_action) +
+                &*active_piece_state, total_verify_us, observed_board));
+            calibration_trace.write("[VerifyTiming] step=" + std::to_string(verification_step) +
+                " route_us=" + std::to_string(route_us) +
+                " total_us=" + std::to_string(total_verify_us));
+            calibration_trace.write("[Calibration] action=" + to_string(completed_action) +
                 " actual_x=" + std::to_string(active_piece_state->x) +
                 " actual_y=" + std::to_string(active_piece_state->y) +
                 " actual_rotation=" + std::to_string(active_piece_state->rotation) +
@@ -693,6 +727,51 @@ int run_live_bot(const LiveConfig& config) {
 
         if (input_inflight || verification_pending) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+
+        // If the position sample plus route search exceeded 10ms, do not send
+        // a correction from that over-budget result. Take a fresh sample and
+        // retry the complete bounded calculation until one fits the budget.
+        if (verification_overrun_latched && manager && active_plan &&
+            active_piece_state && manager->state().current_piece) {
+            const auto retry_begin = Clock::now();
+            Frame& frame = frame_buffer;
+            if (capture.capture(frame, &error)) {
+                const Board observed = recognizer.read_board(frame);
+                const auto located = recognizer.detect_active_piece(
+                    frame, observed, manager->state().board,
+                    active_plan->action_piece, active_piece_state);
+                if (located) {
+                    active_piece_state = *located;
+                    const auto route = harddrop_route(
+                        manager->state().board, active_plan->action_piece,
+                        *active_piece_state, active_plan->placement);
+                    const auto retry_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now() - retry_begin).count();
+                    ++verification_step;
+                    if (retry_us <= 10000) {
+                        verified_route_after_sample = route;
+                        verified_route_ready = true;
+                        verification_overrun_latched = false;
+                        calibration_trace.write(calibration_record(
+                            verification_step, last_verified_action, "recheck_route_accepted",
+                            &*active_piece_state, retry_us, observed));
+                    } else {
+                        calibration_trace.write(calibration_record(
+                            verification_step, last_verified_action, "recheck_over_budget",
+                            &*active_piece_state, retry_us, observed));
+                    }
+                } else {
+                    const auto retry_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now() - retry_begin).count();
+                    calibration_trace.write(calibration_record(
+                        ++verification_step, last_verified_action, "recheck_piece_not_localized",
+                        nullptr, retry_us, observed));
+                }
+            }
+            if (verification_overrun_latched)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             continue;
         }
 
@@ -755,24 +834,23 @@ int run_live_bot(const LiveConfig& config) {
 
         // Recalculate from the observed piece coordinates after every primitive.
         // A short/long horizontal pulse therefore cannot poison the next command.
-        const auto route = harddrop_route(
-            manager->state().board, active_plan->action_piece,
-            *active_piece_state, active_plan->placement);
+        std::optional<std::vector<Action>> route;
+        if (verified_route_ready) {
+            route = std::move(verified_route_after_sample);
+            verified_route_after_sample.reset();
+            verified_route_ready = false;
+        } else {
+            route = harddrop_route(
+                manager->state().board, active_plan->action_piece,
+                *active_piece_state, active_plan->placement);
+        }
         if (!route) {
             diagnostics.event("calibration_route_unreachable", manager->state(),
-                "no verified route from the latest observed piece position; waiting for next visual sample");
-            Frame& frame = frame_buffer;
-            if (capture.capture(frame, nullptr)) {
-                const auto board = recognizer.read_board(frame);
-                const auto located = recognizer.detect_active_piece(
-                    frame, board, manager->state().board,
-                    active_plan->action_piece, active_piece_state);
-                if (located) active_piece_state = *located;
-                calibration_trace.write("[RouteRecheck] piece=" +
-                    std::string(1, to_char(active_plan->action_piece)) +
-                    " localized=" + std::string(located ? "1" : "0") + "\n" + board.render());
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                "no verified route from the latest observed position; selecting a new reachable target");
+            active_plan.reset();
+            expected_after_lock.reset();
+            verified_route_ready = false;
+            verified_route_after_sample.reset();
             continue;
         }
 
