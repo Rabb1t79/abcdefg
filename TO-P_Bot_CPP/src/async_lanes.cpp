@@ -250,8 +250,18 @@ void AsyncVisionLane::run() {
                     *request_copy->fallback_piece, request_copy->fallback_hint);
                 result.fallback_match = result.active.has_value();
             }
-            if (result.active)
-                result.active->last_action_rotation = request_copy->last_action_rotation;
+            if (result.active) {
+                if (request_copy->rotation_attempt && request_copy->hint) {
+                    // A failed rotation attempt preserves the previous T-spin
+                    // qualifying action; only a changed orientation makes this
+                    // pulse the new last rotation.
+                    result.active->last_action_rotation =
+                        request_copy->hint->last_action_rotation ||
+                        result.active->rotation != request_copy->hint->rotation;
+                } else {
+                    result.active->last_action_rotation = request_copy->last_action_rotation;
+                }
+            }
 
             if (result.active && request_copy->resolve_lock && !result.fallback_match) {
                 result.actual_settled = observed;

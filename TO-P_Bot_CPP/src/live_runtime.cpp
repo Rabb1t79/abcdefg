@@ -375,9 +375,9 @@ int run_live_bot(const LiveConfig& config) {
         request.expected_piece = active_plan->action_piece;
         request.settled_board = manager->state().board;
         request.hint = active_piece_state;
-        request.last_action_rotation = for_action
-            ? (pending_action == Action::RotateCW || pending_action == Action::RotateCCW)
-            : active_piece_state->last_action_rotation;
+        request.last_action_rotation = active_piece_state->last_action_rotation;
+        request.rotation_attempt = for_action &&
+            (pending_action == Action::RotateCW || pending_action == Action::RotateCCW);
         request.target = active_plan->placement;
         if (for_action && pending_action == Action::Hold) {
             request.hint = PieceState{active_plan->action_piece, 0, kSpawnX, kSpawnY, false};
@@ -393,6 +393,7 @@ int run_live_bot(const LiveConfig& config) {
             request.settled_board = expected_after_lock->board;
             request.hint = PieceState{request.expected_piece, 0, kSpawnX, kSpawnY, false};
             request.last_action_rotation = false;
+            request.rotation_attempt = false;
             request.target.reset();
             request.resolve_lock = true;
         }
@@ -767,10 +768,13 @@ int run_live_bot(const LiveConfig& config) {
                     force_no_hold_for_current = false;
                     current_plan_job_id = 0;
 
-                    if (!board_matched) {
+                    if (!board_matched && !correction_pending)
                         enter_correction("settled board differed from prediction; actual board adopted");
+                    // A visually confirmed lock is a full-state synchronization
+                    // boundary. It also closes any correction that was opened
+                    // while waiting for the previous active-piece observation.
+                    if (correction_pending)
                         synchronize_after_correction();
-                    }
                 } else if (route_waiting) {
                     active_piece_state = *observation.active;
                     if (!observation.route_computed) {

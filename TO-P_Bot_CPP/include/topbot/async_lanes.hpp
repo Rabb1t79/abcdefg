@@ -53,6 +53,7 @@ struct VisionRequest {
     std::optional<Piece> fallback_piece;
     std::optional<PieceState> fallback_hint;
     bool last_action_rotation{false};
+    bool rotation_attempt{false};
     std::optional<Placement> target;
     bool resolve_lock{false};
 };
