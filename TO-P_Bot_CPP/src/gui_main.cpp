@@ -124,8 +124,8 @@ void refresh_ui(AppState* state) {
     EnableWindow(state->toggleButton,
         !state->closing && (terminal || status != topbot::LiveStatus::Recovering));
 
-    // Editing controls steal focus from the game window. Lock them while the
-    // runtime is active; the selected values remain editable when safely paused.
+    // Runtime settings are captured when the worker launches. Keep them editable
+    // before launch and after exit; mid-session edits would not affect the live config.
     const bool can_edit = !state->closing && !state->config_locked;
     EnableWindow(state->titleEdit, can_edit);
     EnableWindow(state->speedCombo, can_edit);

@@ -39,6 +39,7 @@ else()
 endif()
 if(WIN32)
     target_link_libraries(topbot_core PUBLIC user32 gdi32)
+    target_link_libraries(topbot_input PRIVATE winmm)
 endif()
 
 find_package(Threads REQUIRED)

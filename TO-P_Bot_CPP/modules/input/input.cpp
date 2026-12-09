@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#include <mmsystem.h>
 #endif
 
 namespace {
@@ -90,13 +91,32 @@ struct TopbotInput {
     uint64_t active_id{0};
     uint64_t started_ms{0};
     uint32_t pressed_key{UINT32_MAX};
+#ifdef _WIN32
+    bool fine_timer_resolution{false};
+#endif
 
-    explicit TopbotInput(const TopbotInputConfig& value) : config(value),
-        worker([this] { run(); }) {}
+    explicit TopbotInput(const TopbotInputConfig& value) : config(value) {
+#ifdef _WIN32
+        // Lower the Windows wait granularity while this input worker is alive.
+        // This keeps short inter-key gaps from expanding to the default timer tick.
+        fine_timer_resolution = timeBeginPeriod(1) == 0;
+#endif
+        try {
+            worker = std::thread([this] { run(); });
+        } catch (...) {
+#ifdef _WIN32
+            if (fine_timer_resolution) timeEndPeriod(1);
+#endif
+            throw;
+        }
+    }
     ~TopbotInput() {
         { std::lock_guard<std::mutex> lock(mutex); stopping = true; cancel_requested = true; }
         cv.notify_all();
         if (worker.joinable()) worker.join();
+#ifdef _WIN32
+        if (fine_timer_resolution) timeEndPeriod(1);
+#endif
     }
     void event(uint32_t type, uint64_t id, uint32_t pulse, int32_t error = 0) {
         std::lock_guard<std::mutex> lock(mutex);
