@@ -628,12 +628,13 @@ int run_live_bot(const LiveConfig& config) {
     };
 
     auto shutdown_runtime = [&] {
+        // Stop the physical keyboard stream before joining background workers.
+        modules.cancel();
+        modules.release_all();
+        (void)modules.lifecycle_signal(LifecycleSignal::BeginShutdown);
         coordinator.stop();
         planner_lane.stop();
         vision_lane.stop();
-        (void)modules.lifecycle_signal(LifecycleSignal::BeginShutdown);
-        modules.cancel();
-        modules.release_all();
         (void)modules.lifecycle_signal(LifecycleSignal::FinishShutdown);
         running = false;
         publish_status(LiveStatus::Stopped);

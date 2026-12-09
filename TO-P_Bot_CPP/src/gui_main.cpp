@@ -124,8 +124,7 @@ void refresh_ui(AppState* state) {
     const bool can_edit = !state->closing &&
         (status == topbot::LiveStatus::Paused ||
          status == topbot::LiveStatus::Stopped ||
-         status == topbot::LiveStatus::Failed ||
-         status == topbot::LiveStatus::Starting);
+         status == topbot::LiveStatus::Failed);
     EnableWindow(state->titleEdit, can_edit);
     EnableWindow(state->speedCombo, can_edit);
     EnableWindow(state->depthCombo, can_edit);
