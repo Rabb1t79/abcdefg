@@ -84,6 +84,19 @@ endif()
 add_executable(topbot_cli src/main.cpp)
 target_link_libraries(topbot_cli PRIVATE topbot_core)
 
+
+if(WIN32)
+    add_executable(topbot_gui WIN32 src/gui_main.cpp)
+    target_link_libraries(topbot_gui PRIVATE topbot_core comctl32)
+    target_compile_features(topbot_gui PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(topbot_gui PRIVATE /W4 /permissive- /EHsc /utf-8)
+        target_compile_definitions(topbot_gui PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    add_dependencies(topbot_gui topbot_input topbot_movement topbot_reflex topbot_lifecycle)
+endif()
+
+
 if(TOPBOT_BUILD_TESTS)
     set(TOPBOT_TEST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/.local/tests/test_main.cpp")
     if(NOT EXISTS "${TOPBOT_TEST_SOURCE}")

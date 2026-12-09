@@ -277,7 +277,7 @@ bool NativeModuleRuntime::submit_placement(const Plan& plan, std::uint64_t comma
     intent.struct_size = sizeof(intent);
     intent.piece_type = static_cast<std::uint32_t>(plan.action_piece);
     intent.use_hold = plan.use_hold ? 1u : 0u;
-    intent.append_hard_drop = 1u; // Phase one is deterministic placement, not spin choreography.
+    intent.append_hard_drop = plan.predicted_transition.tspin_kind == 0 ? 1u : 0u;
     intent.route_count = static_cast<std::uint32_t>(plan.placement.route.size());
     intent.route_actions = route.data();
 

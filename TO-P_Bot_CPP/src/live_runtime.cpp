@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <streambuf>
 #include <thread>
 #include <vector>
 
@@ -198,22 +199,105 @@ std::string calibration_record(std::uint64_t step, Action action,
 
 } // namespace
 
+class ControlLogStreambuf final : public std::streambuf {
+public:
+    explicit ControlLogStreambuf(LiveControl& control) : control_(control) {}
+
+protected:
+    int_type overflow(int_type ch) override {
+        if (traits_type::eq_int_type(ch, traits_type::eof())) {
+            flush_pending();
+            return traits_type::not_eof(ch);
+        }
+        {
+            std::lock_guard<std::mutex> lock(local_mutex_);
+            pending_.push_back(traits_type::to_char_type(ch));
+            if (traits_type::to_char_type(ch) == '\n')
+                flush_locked();
+        }
+        return ch;
+    }
+
+    std::streamsize xsputn(const char* text, std::streamsize count) override {
+        std::lock_guard<std::mutex> lock(local_mutex_);
+        for (std::streamsize i = 0; i < count; ++i) {
+            pending_.push_back(text[i]);
+            if (text[i] == '\n')
+                flush_locked();
+        }
+        return count;
+    }
+
+    int sync() override {
+        flush_pending();
+        return 0;
+    }
+
+private:
+    void flush_pending() {
+        std::lock_guard<std::mutex> lock(local_mutex_);
+        flush_locked();
+    }
+
+    void flush_locked() {
+        if (pending_.empty()) return;
+        std::lock_guard<std::mutex> lock(control_.log_mutex);
+        control_.log_lines.push_back(std::move(pending_));
+        while (control_.log_lines.size() > 1200)
+            control_.log_lines.pop_front();
+        pending_.clear();
+    }
+
+    LiveControl& control_;
+    std::mutex local_mutex_;
+    std::string pending_;
+};
+
+class ScopedControlLogRedirect {
+public:
+    explicit ScopedControlLogRedirect(LiveControl& control)
+        : buffer_(control), old_out_(std::cout.rdbuf(&buffer_)),
+          old_err_(std::cerr.rdbuf(&buffer_)) {}
+    ~ScopedControlLogRedirect() {
+        std::cout.flush();
+        std::cerr.flush();
+        std::cout.rdbuf(old_out_);
+        std::cerr.rdbuf(old_err_);
+    }
+    ScopedControlLogRedirect(const ScopedControlLogRedirect&) = delete;
+    ScopedControlLogRedirect& operator=(const ScopedControlLogRedirect&) = delete;
+private:
+    ControlLogStreambuf buffer_;
+    std::streambuf* old_out_{};
+    std::streambuf* old_err_{};
+};
+
+
 int run_live_bot(const LiveConfig& config) {
     using namespace runtime;
+    std::unique_ptr<ScopedControlLogRedirect> control_log;
+    if (config.control) control_log = std::make_unique<ScopedControlLogRedirect>(*config.control);
+    const auto publish_status = [&config](LiveStatus status) {
+        if (config.control) config.control->status.store(status);
+    };
+    publish_status(LiveStatus::Starting);
     set_dpi_awareness();
 
     Win32WindowCapture bootstrap_capture(config.window_title_token);
     std::string error;
     if (!bootstrap_capture.locate(&error)) {
+        publish_status(LiveStatus::Failed);
         std::cerr << error << "\n";
         return 2;
     }
 
     NativeModuleRuntime modules;
     if (!modules.load(bootstrap_capture.native_handle(), &error)) {
+        publish_status(LiveStatus::Failed);
         std::cerr << "Native module initialization failed: " << error << "\n";
         return 3;
     }
+    publish_status(LiveStatus::Paused);
 
     BoardRecognizer recognizer;
     LaneCoordinator coordinator;
@@ -259,6 +343,7 @@ int run_live_bot(const LiveConfig& config) {
     bool route_waiting = false;
     bool route_ready = false;
     bool correction_pending = false;
+    bool pause_at_piece_boundary = false;
 
     std::optional<StateManager> manager;
     std::optional<Plan> active_plan;
@@ -359,6 +444,7 @@ int run_live_bot(const LiveConfig& config) {
         modules.release_all();
         running = false;
         recovery_latched = true;
+        publish_status(LiveStatus::Recovering);
         enter_correction("recovery latch: " + reason);
         if (manager)
             diagnostics.event("calibration_recovery_required", manager->state(), reason);
@@ -415,6 +501,29 @@ int run_live_bot(const LiveConfig& config) {
         return true;
     };
 
+
+    auto apply_speed = [&](ModuleTiming timing) {
+        const int speed = config.control
+            ? std::clamp(config.control->speed_percent.load(), 75, 250) : 100;
+        const auto scale = [speed](std::uint32_t value, std::uint32_t minimum,
+                                   std::uint32_t maximum) {
+            const auto scaled = static_cast<std::uint32_t>(
+                (static_cast<std::uint64_t>(value) * 100u +
+                 static_cast<std::uint64_t>(speed / 2)) /
+                static_cast<std::uint64_t>(speed));
+            return std::clamp(scaled, minimum, maximum);
+        };
+        timing.default_hold_ms = scale(timing.default_hold_ms, 8u, 80u);
+        timing.hold_key_ms = scale(timing.hold_key_ms, 8u, 100u);
+        timing.i_rotation_hold_ms = scale(timing.i_rotation_hold_ms, 12u, 100u);
+        timing.hard_drop_hold_ms = scale(timing.hard_drop_hold_ms, 8u, 80u);
+        timing.inter_action_gap_ms = scale(timing.inter_action_gap_ms, 0u, 80u);
+        timing.rotation_gap_ms = scale(timing.rotation_gap_ms, 0u, 100u);
+        timing.post_rotation_settle_ms = scale(timing.post_rotation_settle_ms, 0u, 150u);
+        timing.post_drop_settle_ms = scale(timing.post_drop_settle_ms, 0u, 250u);
+        return timing;
+    };
+
     auto submit_one_action = [&](Action action) -> bool {
         if (!manager || !active_plan || !active_piece_state) return false;
         ModuleTiming timing = base_timing;
@@ -428,6 +537,7 @@ int run_live_bot(const LiveConfig& config) {
         } else if (action == Action::HardDrop) {
             timing.hard_drop_hold_ms = hard_drop_tap_ms;
         }
+        timing = apply_speed(timing);
 
         const auto command_id = next_command_id++;
         if (!modules.submit_action(action, active_plan->action_piece, command_id,
@@ -451,6 +561,49 @@ int run_live_bot(const LiveConfig& config) {
         return true;
     };
 
+
+    auto submit_batch_route = [&]() -> bool {
+        if (!manager || !active_plan || !active_piece_state || !route_after_observation)
+            return false;
+        Plan batch_plan = *active_plan;
+        // HOLD has already been sent and visually verified as a separate operation.
+        batch_plan.use_hold = false;
+        batch_plan.placement.route = *route_after_observation;
+
+        ModuleTiming timing = base_timing;
+        timing.default_hold_ms = horizontal_tap_ms;
+        timing.i_rotation_hold_ms = i_rotation_tap_ms;
+        timing.hard_drop_hold_ms = hard_drop_tap_ms;
+        timing = apply_speed(timing);
+
+        const std::size_t route_steps = batch_plan.placement.route.size();
+        const bool will_hard_drop = batch_plan.predicted_transition.tspin_kind == 0;
+        const auto command_id = next_command_id++;
+        if (!modules.submit_placement(batch_plan, command_id, timing, &error)) {
+            diagnostics.event("batch_route_rejected", manager->state(),
+                "steps=" + std::to_string(route_steps) + " error=" + error);
+            return false;
+        }
+
+        // HardDrop is the lock-boundary verification marker. T-spin routes omit
+        // the physical hard-drop pulse and wait for the game's natural lock.
+        pending_action = Action::HardDrop;
+        pending_before_state = active_piece_state;
+        input_inflight = true;
+        verification_pending = false;
+        route_waiting = false;
+        route_ready = false;
+        route_after_observation.reset();
+        std::cout << "[InputLane] batch cmd=" << command_id
+                  << " steps=" << route_steps
+                  << " hard_drop=" << (will_hard_drop ? 1 : 0)
+                  << " from=(" << active_piece_state->x << ","
+                  << active_piece_state->y << ",r" << active_piece_state->rotation << ")"
+                  << " speed=" << (config.control ? config.control->speed_percent.load() : 100)
+                  << "%\n";
+        return true;
+    };
+
     auto submit_current_plan_job = [&] {
         if (!manager || !active_piece_state || !manager->state().current_piece ||
             coordinator.correcting())
@@ -467,24 +620,77 @@ int run_live_bot(const LiveConfig& config) {
                       << current_plan_job_id << " epoch=" << current_plan_job_epoch << "\n";
     };
 
+    auto shutdown_runtime = [&] {
+        coordinator.stop();
+        planner_lane.stop();
+        vision_lane.stop();
+        (void)modules.lifecycle_signal(LifecycleSignal::BeginShutdown);
+        modules.cancel();
+        modules.release_all();
+        (void)modules.lifecycle_signal(LifecycleSignal::FinishShutdown);
+        running = false;
+        publish_status(LiveStatus::Stopped);
+    };
+
     while (true) {
         modules.heartbeat();
 
         if (running && modules.lifecycle_recovery_required())
             signal_recovery("Lifecycle watchdog expired; no further movement will be sent.");
 
-        if (key_pressed_edge(kVkF10, previous_f10)) {
+
+        if (config.control) {
+            const auto command = static_cast<LiveCommand>(
+                config.control->command.exchange(static_cast<int>(LiveCommand::None)));
+            if (command == LiveCommand::Exit) {
+                std::cout << "Exit requested from control panel.\n";
+                shutdown_runtime();
+                return 0;
+            } else if (command == LiveCommand::VisionDump) {
+                Frame frame;
+                if (bootstrap_capture.capture(frame, &error))
+                    print_snapshot(frame, recognizer);
+                else
+                    std::cout << "Manual vision capture failed: " << error << "\n";
+            } else if (command == LiveCommand::EmergencyStop) {
+                modules.cancel();
+                signal_recovery("Emergency stop requested; current piece state is uncertain.");
+            } else if (command == LiveCommand::Toggle) {
+                if (running) {
+                    if (input_inflight || verification_pending || route_waiting || active_plan) {
+                        pause_at_piece_boundary = true;
+                        publish_status(LiveStatus::PausePending);
+                        std::cout << "Pause queued: finishing the current piece, then pausing at a verified lock boundary.\n";
+                    } else {
+                        (void)modules.lifecycle_signal(LifecycleSignal::Pause);
+                        running = false;
+                        modules.release_all();
+                        publish_status(LiveStatus::Paused);
+                        std::cout << ">> PAUSED\n";
+                    }
+                } else if (recovery_latched) {
+                    std::cout << "Recovery is latched. Exit and start a fresh game before restarting.\n";
+                } else if (!bootstrap_capture.bring_to_front(&error)) {
+                    std::cout << "Cannot start: " << error << "\n";
+                } else {
+                    if (!modules.lifecycle_signal(LifecycleSignal::Start, &error)) {
+                        std::cout << "Lifecycle start rejected: " << error << "\n";
+                        continue;
+                    }
+                    running = true;
+                    publish_status(LiveStatus::Running);
+                    std::cout << ">> RUN\n";
+                }
+            }
+        }
+
+        if (!config.control && key_pressed_edge(kVkF10, previous_f10)) {
             std::cout << "Exit requested.\n";
-            coordinator.stop();
-            planner_lane.stop();
-            vision_lane.stop();
-            (void)modules.lifecycle_signal(LifecycleSignal::BeginShutdown);
-            modules.release_all();
-            (void)modules.lifecycle_signal(LifecycleSignal::FinishShutdown);
+            shutdown_runtime();
             return 0;
         }
 
-        if (key_pressed_edge(kVkF8, previous_f8)) {
+        if (!config.control && key_pressed_edge(kVkF8, previous_f8)) {
             Frame frame;
             if (bootstrap_capture.capture(frame, &error))
                 print_snapshot(frame, recognizer);
@@ -492,7 +698,7 @@ int run_live_bot(const LiveConfig& config) {
                 std::cout << "Manual vision capture failed: " << error << "\n";
         }
 
-        if (key_pressed_edge(kVkF9, previous_f9)) {
+        if (!config.control && key_pressed_edge(kVkF9, previous_f9)) {
             if (running) {
                 if (input_inflight || verification_pending || route_waiting || active_plan) {
                     signal_recovery("Pause requested during a piece cycle; input/vision state is being latched for safety.");
@@ -500,6 +706,7 @@ int run_live_bot(const LiveConfig& config) {
                     (void)modules.lifecycle_signal(LifecycleSignal::Pause);
                     running = false;
                     modules.release_all();
+                    publish_status(LiveStatus::Paused);
                     std::cout << ">> PAUSED\n";
                 }
             } else if (recovery_latched) {
@@ -512,6 +719,7 @@ int run_live_bot(const LiveConfig& config) {
                     continue;
                 }
                 running = true;
+                publish_status(LiveStatus::Running);
                 std::cout << ">> RUN\n";
             }
         }
@@ -580,6 +788,7 @@ int run_live_bot(const LiveConfig& config) {
             initialized = true;
 
             if (!vision_lane.start(&error)) {
+                publish_status(LiveStatus::Failed);
                 std::cerr << "Vision lane failed to start: " << error << "\n";
                 return 4;
             }
@@ -775,6 +984,16 @@ int run_live_bot(const LiveConfig& config) {
                     // while waiting for the previous active-piece observation.
                     if (correction_pending)
                         synchronize_after_correction();
+
+                    if (pause_at_piece_boundary) {
+                        pause_at_piece_boundary = false;
+                        (void)modules.lifecycle_signal(LifecycleSignal::Pause);
+                        modules.release_all();
+                        running = false;
+                        publish_status(LiveStatus::Paused);
+                        std::cout << "Pause completed at a visually confirmed lock boundary. State is retained.
+";
+                    }
                 } else if (route_waiting) {
                     active_piece_state = *observation.active;
                     if (!observation.route_computed) {
@@ -1075,17 +1294,24 @@ int run_live_bot(const LiveConfig& config) {
             continue;
         }
 
-        const Action next_action = route_after_observation->empty()
-            ? Action::HardDrop : route_after_observation->front();
-        route_ready = false;
-        route_after_observation.reset();
-        if (next_action == Action::HardDrop && !expected_after_lock) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
-        if (!submit_one_action(next_action)) {
-            signal_recovery("Input lane rejected a calibrated primitive: " + error);
-            continue;
+        if (config.batch_execution) {
+            if (!submit_batch_route()) {
+                signal_recovery("Input lane rejected the continuous placement route: " + error);
+                continue;
+            }
+        } else {
+            const Action next_action = route_after_observation->empty()
+                ? Action::HardDrop : route_after_observation->front();
+            route_ready = false;
+            route_after_observation.reset();
+            if (next_action == Action::HardDrop && !expected_after_lock) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if (!submit_one_action(next_action)) {
+                signal_recovery("Input lane rejected a calibrated primitive: " + error);
+                continue;
+            }
         }
     }
 }
