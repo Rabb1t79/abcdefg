@@ -50,6 +50,7 @@ struct AppState {
     topbot::LiveConfig config{};
     std::thread worker;
     bool closing{false};
+    bool config_locked{false};
 };
 
 std::wstring utf8_to_wide(const std::string& input) {
@@ -101,6 +102,12 @@ void refresh_ui(AppState* state) {
     for (const auto& line : lines) append_log(state, line);
 
     const auto status = state->control->status.load();
+    const bool terminal = status == topbot::LiveStatus::Stopped ||
+                          status == topbot::LiveStatus::Failed;
+    if (terminal && state->config_locked) {
+        if (state->worker.joinable()) state->worker.join();
+        state->config_locked = false;
+    }
     const wchar_t* label = L"状态：正在初始化";
     const wchar_t* button = L"开始";
     switch (status) {
@@ -114,17 +121,12 @@ void refresh_ui(AppState* state) {
     }
     SetWindowTextW(state->statusLabel, label);
     SetWindowTextW(state->toggleButton, button);
-    const bool terminal = status == topbot::LiveStatus::Stopped ||
-                          status == topbot::LiveStatus::Failed;
     EnableWindow(state->toggleButton,
         !state->closing && (terminal || status != topbot::LiveStatus::Recovering));
 
     // Editing controls steal focus from the game window. Lock them while the
     // runtime is active; the selected values remain editable when safely paused.
-    const bool can_edit = !state->closing &&
-        (status == topbot::LiveStatus::Paused ||
-         status == topbot::LiveStatus::Stopped ||
-         status == topbot::LiveStatus::Failed);
+    const bool can_edit = !state->closing && !state->config_locked;
     EnableWindow(state->titleEdit, can_edit);
     EnableWindow(state->speedCombo, can_edit);
     EnableWindow(state->depthCombo, can_edit);
@@ -136,6 +138,7 @@ void join_finished_worker(AppState* state) {
         const auto status = state->control->status.load();
         if (status == topbot::LiveStatus::Stopped || status == topbot::LiveStatus::Failed) {
             state->worker.join();
+            state->config_locked = false;
         }
     }
 }
@@ -158,6 +161,7 @@ void start_or_toggle(AppState* state) {
         state->config.control = state->control;
         state->control->command.store(static_cast<int>(topbot::LiveCommand::Toggle));
         state->control->status.store(topbot::LiveStatus::Starting);
+        state->config_locked = true;
         state->worker = std::thread([control = state->control, config = state->config] {
             try {
                 const int result = topbot::run_live_bot(config);

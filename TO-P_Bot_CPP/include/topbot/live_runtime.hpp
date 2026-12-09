@@ -31,7 +31,7 @@ enum class LiveStatus : int {
 struct LiveControl {
     std::atomic<int> command{static_cast<int>(LiveCommand::None)};
     std::atomic<int> speed_percent{150};
-    std::atomic<LiveStatus> status{LiveStatus::Starting};
+    std::atomic<LiveStatus> status{LiveStatus::Paused};
     std::mutex log_mutex;
     std::deque<std::string> log_lines;
 };

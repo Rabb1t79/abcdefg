@@ -310,15 +310,18 @@ int run_live_bot(const LiveConfig& config) {
 
     const SearchConfig search_config = make_search_config(config);
     ModuleTiming base_timing{};
+    // Keep every key-down long enough to be sampled by a typical 60Hz game loop.
+    // The speed slider may shorten pulses, but never below the safety floors in apply_speed.
     base_timing.default_hold_ms = static_cast<std::uint32_t>(
-        std::clamp(config.key_hold_ms, 8, 80));
+        std::clamp(config.key_hold_ms, 20, 80));
     base_timing.hold_key_ms = static_cast<std::uint32_t>(
-        std::clamp(config.hold_key_ms, 8, 100));
+        std::clamp(config.hold_key_ms, 22, 100));
     base_timing.i_rotation_hold_ms = static_cast<std::uint32_t>(
-        std::clamp(config.i_rotation_key_ms, 12, 100));
+        std::clamp(config.i_rotation_key_ms, 30, 100));
+    base_timing.hard_drop_hold_ms = 22;
     base_timing.inter_action_gap_ms = 4;
-    base_timing.rotation_gap_ms = 4;
-    base_timing.post_rotation_settle_ms = 4;
+    base_timing.rotation_gap_ms = 5;
+    base_timing.post_rotation_settle_ms = 8;
     base_timing.post_drop_settle_ms = 25;
 
     std::cout << "TO-P Bot asynchronous multi-lane runtime 0.5\n"
@@ -513,14 +516,14 @@ int run_live_bot(const LiveConfig& config) {
                 static_cast<std::uint64_t>(speed));
             return std::clamp(scaled, minimum, maximum);
         };
-        timing.default_hold_ms = scale(timing.default_hold_ms, 8u, 80u);
-        timing.hold_key_ms = scale(timing.hold_key_ms, 8u, 100u);
-        timing.i_rotation_hold_ms = scale(timing.i_rotation_hold_ms, 12u, 100u);
-        timing.hard_drop_hold_ms = scale(timing.hard_drop_hold_ms, 8u, 80u);
-        timing.inter_action_gap_ms = scale(timing.inter_action_gap_ms, 0u, 80u);
-        timing.rotation_gap_ms = scale(timing.rotation_gap_ms, 0u, 100u);
-        timing.post_rotation_settle_ms = scale(timing.post_rotation_settle_ms, 0u, 150u);
-        timing.post_drop_settle_ms = scale(timing.post_drop_settle_ms, 0u, 250u);
+        timing.default_hold_ms = scale(timing.default_hold_ms, 20u, 80u);
+        timing.hold_key_ms = scale(timing.hold_key_ms, 22u, 100u);
+        timing.i_rotation_hold_ms = scale(timing.i_rotation_hold_ms, 30u, 100u);
+        timing.hard_drop_hold_ms = scale(timing.hard_drop_hold_ms, 20u, 80u);
+        timing.inter_action_gap_ms = scale(timing.inter_action_gap_ms, 3u, 80u);
+        timing.rotation_gap_ms = scale(timing.rotation_gap_ms, 4u, 100u);
+        timing.post_rotation_settle_ms = scale(timing.post_rotation_settle_ms, 4u, 150u);
+        timing.post_drop_settle_ms = scale(timing.post_drop_settle_ms, 15u, 250u);
         return timing;
     };
 
@@ -819,8 +822,14 @@ int run_live_bot(const LiveConfig& config) {
         // Input is always polled independently of visual recognition and planning.
         if (input_inflight) {
             const auto update = modules.poll();
+            if (update.events_processed > 0) {
+                std::cout << "[InputLane] batch progress events=" << update.events_processed
+                          << " last_event_type=" << update.last_event_type
+                          << " pulse_index=" << update.last_pulse_index << "\n";
+            }
             if (update.state == ModuleExecutionState::Completed) {
                 input_inflight = false;
+                std::cout << "[InputLane] batch completed; requesting visual lock verification.\n";
                 if (!request_active_observation(true)) {
                     signal_recovery("Cannot create a fresh visual verification request for the completed input.");
                     continue;
@@ -836,6 +845,18 @@ int run_live_bot(const LiveConfig& config) {
         // Vision results are consumed asynchronously. The sensor worker never waits
         // for the Host; it continues capturing while the planner/input lanes run.
         if (verification_pending || route_waiting) {
+            const auto request_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - pending_started).count();
+            if (request_age_ms >= 5000) {
+                const std::string stage = verification_pending && pending_action
+                    ? to_string(*pending_action) : std::string("route-localization");
+                calibration_trace.write("[Coordinator] visual request timeout stage=" + stage +
+                    " elapsed_ms=" + std::to_string(request_age_ms));
+                signal_recovery("Visual verification timed out after " +
+                    std::to_string(request_age_ms) + "ms at stage " + stage +
+                    "; controller stopped instead of waiting indefinitely.");
+                continue;
+            }
             VisionResult observation;
             if (!vision_lane.take_result(active_vision_request_id,
                                          last_vision_sequence, observation)) {
