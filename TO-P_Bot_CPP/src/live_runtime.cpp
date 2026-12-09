@@ -823,6 +823,16 @@ int run_live_bot(const LiveConfig& config) {
         return timing;
     };
 
+    const ModuleTiming effective_timing = apply_speed(base_timing);
+    std::cout << "[InputTiming] speed="
+              << (config.control ? config.control->speed_percent.load() : 100)
+              << "% normal_press=" << effective_timing.default_hold_ms
+              << "ms action_gap=" << effective_timing.inter_action_gap_ms
+              << "ms rotation_gap=" << effective_timing.rotation_gap_ms
+              << "ms hold_press=" << effective_timing.hold_key_ms
+              << "ms hard_drop_press=" << effective_timing.hard_drop_hold_ms
+              << "ms; each primitive waits for a fresh visual confirmation.\n";
+
     auto submit_one_action = [&](Action action) -> bool {
         if (!manager || !active_plan || !active_piece_state) return false;
         ModuleTiming timing = base_timing;
@@ -1089,22 +1099,28 @@ int run_live_bot(const LiveConfig& config) {
         if (verification_pending || route_waiting) {
             const auto request_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 Clock::now() - pending_started).count();
-            // Primitive movement/rotation gets ten fresh frames. HOLD needs
-            // time for the held piece to spawn; hard-drop needs lock/line-clear
-            // and next-piece spawn animation to settle.
+            // The sample count remains the hard safety limit. Wall time is only
+            // a watchdog for a stalled capture lane, so allow scheduling/capture
+            // jitter instead of assuming every fresh frame arrives in 17ms.
             const std::uint64_t calibration_frame_budget =
                 verification_pending && pending_action == Action::Hold ? 60u :
                 (verification_pending && pending_action == Action::HardDrop ? 90u : 10u);
+            constexpr std::uint64_t kWatchdogMsPerFrame = 25u;
             const std::int64_t calibration_timeout_ms =
-                static_cast<std::int64_t>(calibration_frame_budget * 17u);
+                static_cast<std::int64_t>(calibration_frame_budget * kWatchdogMsPerFrame);
             if (request_age_ms >= calibration_timeout_ms) {
                 const std::string stage = verification_pending && pending_action
                     ? to_string(*pending_action) : std::string("route-localization");
+                const std::string capture_error = vision_lane.last_capture_error();
                 calibration_trace.write("[Coordinator] visual request timeout stage=" + stage +
-                    " elapsed_ms=" + std::to_string(request_age_ms));
+                    " elapsed_ms=" + std::to_string(request_age_ms) +
+                    " samples=" + std::to_string(wait_samples) + "/" +
+                    std::to_string(calibration_frame_budget) +
+                    (capture_error.empty() ? "" : " capture_error=" + capture_error));
                 signal_recovery(std::to_string(calibration_frame_budget) +
-                    "-frame calibration deadline exceeded after " +
+                    "-frame calibration watchdog expired after " +
                     std::to_string(request_age_ms) + "ms at stage " + stage +
+                    " samples=" + std::to_string(wait_samples) +
                     "; no unverified next action will be sent.");
                 continue;
             }
@@ -1237,7 +1253,7 @@ int run_live_bot(const LiveConfig& config) {
                     active_piece_state = *observation.active;
                     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::now() - pending_started).count();
-                    if (elapsed >= 1530 || action_cycle_attempts >= 10u) {
+                    if (elapsed >= calibration_timeout_ms || action_cycle_attempts >= 10u) {
                         signal_recovery("Hard-drop did not lock within the 90-frame calibration budget.");
                         continue;
                     }
