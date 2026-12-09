@@ -1142,6 +1142,24 @@ int run_live_bot(const LiveConfig& config) {
                     " added=" + std::to_string(observation.added_cells) +
                     " frame=" + std::to_string(observation.sequence));
 
+                // Surface sparse calibration checkpoints in the GUI log so
+                // users can distinguish "not spawned yet" from a real mismatch.
+                if (observation.calibration_status != 2 || wait_samples == 1u ||
+                    wait_samples % 10u == 0u) {
+                    std::cout << "[CalibrationDLL] action="
+                              << (pending_action ? to_string(*pending_action) : "RESCAN")
+                              << " status=" << observation.calibration_status
+                              << " frame=" << wait_samples << "/" << calibration_frame_budget
+                              << " active="
+                              << (observation.active
+                                  ? std::string(1, to_char(observation.active->piece))
+                                  : std::string("none"))
+                              << " lock=" << (observation.lock_found ? 1 : 0)
+                              << " board_match=" << (observation.board_match ? 1 : 0)
+                              << " diff=" << observation.missing_cells << "/"
+                              << observation.added_cells << "\\n";
+                }
+
                 // Capture latency is not a validity test. GDI BitBlt can take
                 // 10-15ms on a 800x600 desktop capture even though recognition is
                 // only a few hundred microseconds. The frame is fresh (sequence
