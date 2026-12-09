@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>

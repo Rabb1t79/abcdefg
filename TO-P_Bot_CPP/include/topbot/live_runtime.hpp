@@ -3,6 +3,7 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <memory>
 #include <optional>
 #include <string>
 

@@ -319,7 +319,7 @@ int run_live_bot(const LiveConfig& config) {
     base_timing.inter_action_gap_ms = 4;
     base_timing.rotation_gap_ms = 4;
     base_timing.post_rotation_settle_ms = 4;
-    base_timing.post_drop_settle_ms = 90;
+    base_timing.post_drop_settle_ms = 25;
 
     std::cout << "TO-P Bot asynchronous multi-lane runtime 0.5\n"
               << "F9 start/pause | F8 manual vision dump | F10 exit\n"
@@ -578,6 +578,13 @@ int run_live_bot(const LiveConfig& config) {
 
         const std::size_t route_steps = batch_plan.placement.route.size();
         const bool will_hard_drop = batch_plan.predicted_transition.tspin_kind == 0;
+        if (route_steps == 0 && !will_hard_drop) {
+            pending_action = Action::HardDrop;
+            pending_before_state = active_piece_state;
+            route_ready = false;
+            route_after_observation.reset();
+            return request_active_observation(true);
+        }
         const auto command_id = next_command_id++;
         if (!modules.submit_placement(batch_plan, command_id, timing, &error)) {
             diagnostics.event("batch_route_rejected", manager->state(),
@@ -991,8 +998,7 @@ int run_live_bot(const LiveConfig& config) {
                         modules.release_all();
                         running = false;
                         publish_status(LiveStatus::Paused);
-                        std::cout << "Pause completed at a visually confirmed lock boundary. State is retained.
-";
+                        std::cout << "Pause completed at a visually confirmed lock boundary. State is retained.\n";
                     }
                 } else if (route_waiting) {
                     active_piece_state = *observation.active;
