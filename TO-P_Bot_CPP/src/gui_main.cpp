@@ -118,6 +118,18 @@ void refresh_ui(AppState* state) {
                           status == topbot::LiveStatus::Failed;
     EnableWindow(state->toggleButton,
         !state->closing && (terminal || status != topbot::LiveStatus::Recovering));
+
+    // Editing controls steal focus from the game window. Lock them while the
+    // runtime is active; the selected values remain editable when safely paused.
+    const bool can_edit = !state->closing &&
+        (status == topbot::LiveStatus::Paused ||
+         status == topbot::LiveStatus::Stopped ||
+         status == topbot::LiveStatus::Failed ||
+         status == topbot::LiveStatus::Starting);
+    EnableWindow(state->titleEdit, can_edit);
+    EnableWindow(state->speedCombo, can_edit);
+    EnableWindow(state->depthCombo, can_edit);
+    EnableWindow(state->modeCombo, can_edit);
 }
 
 void join_finished_worker(AppState* state) {
