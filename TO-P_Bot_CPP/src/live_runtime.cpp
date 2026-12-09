@@ -903,7 +903,7 @@ int run_live_bot(const LiveConfig& config) {
                     std::cout << "[VisionTiming] slow sample accepted capture="
                               << observation.capture_us << "us compute="
                               << vision_compute_us << "us total="
-                              << observation.total_us << "us; frame retained.\\n";
+                              << observation.total_us << "us; frame retained.\n";
                     last_slow_vision_report = Clock::now();
                 }
 
