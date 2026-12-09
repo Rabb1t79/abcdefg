@@ -280,7 +280,8 @@ void create_ui(AppState* state) {
         ES_NOHIDESEL | WS_TABSTOP, 18, 166, 910, 430, kIdLog);
     append_log(state, "[GUI] TO-P Bot 控制面板已就绪。");
     append_log(state, "[GUI] 已启用逐动作校准：移动、旋转、HOLD、强降均须核查后放行。");
-    append_log(state, "[GUI] 单次校准最多 10 帧；无法确认时保护性停止，不盲目继续。");
+    append_log(state, "[GUI] 移动/旋转最多校准 10 帧；HOLD 60 帧，强降锁定 90 帧。");
+    append_log(state, "[GUI] 校准时限从输入完成后开始；无法确认时保护性停止，不盲目继续。");
 }
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {

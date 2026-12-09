@@ -782,7 +782,12 @@ int run_live_bot(const LiveConfig& config) {
         vision_after_sequence = request.after_sequence;
         last_vision_sequence = request.after_sequence;
         wait_samples = 0;
-        pending_started = action_cycle_action ? action_cycle_started : Clock::now();
+        // Start the visual deadline only after the input module has completed
+        // and this fresh-frame request is actually queued. Key hold/release
+        // time must not consume the visual calibration frame budget.
+        pending_started = Clock::now();
+        if (for_action && action_cycle_action && action_cycle_attempts == 1u)
+            action_cycle_started = pending_started;
         last_wait_report = Clock::now();
         last_wait_report_ms = coordinator.logical_elapsed_ms();
         vision_lane.request(request);
@@ -1084,13 +1089,21 @@ int run_live_bot(const LiveConfig& config) {
         if (verification_pending || route_waiting) {
             const auto request_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 Clock::now() - pending_started).count();
-            constexpr std::int64_t kMaxCalibrationMs = 167;
-            if (request_age_ms >= kMaxCalibrationMs) {
+            // Primitive movement/rotation gets ten fresh frames. HOLD needs
+            // time for the held piece to spawn; hard-drop needs lock/line-clear
+            // and next-piece spawn animation to settle.
+            const std::uint64_t calibration_frame_budget =
+                verification_pending && pending_action == Action::Hold ? 60u :
+                (verification_pending && pending_action == Action::HardDrop ? 90u : 10u);
+            const std::int64_t calibration_timeout_ms =
+                static_cast<std::int64_t>(calibration_frame_budget * 17u);
+            if (request_age_ms >= calibration_timeout_ms) {
                 const std::string stage = verification_pending && pending_action
                     ? to_string(*pending_action) : std::string("route-localization");
                 calibration_trace.write("[Coordinator] visual request timeout stage=" + stage +
                     " elapsed_ms=" + std::to_string(request_age_ms));
-                signal_recovery("10-frame calibration deadline exceeded after " +
+                signal_recovery(std::to_string(calibration_frame_budget) +
+                    "-frame calibration deadline exceeded after " +
                     std::to_string(request_age_ms) + "ms at stage " + stage +
                     "; no unverified next action will be sent.");
                 continue;
@@ -1168,8 +1181,10 @@ int run_live_bot(const LiveConfig& config) {
                         signal_recovery("Calibration.dll error: " + observation.error);
                         continue;
                     }
-                    if (wait_samples >= 10u || waited >= 167) {
-                        signal_recovery("Active piece remained unlocalized after ten calibration frames.");
+                    if (wait_samples >= calibration_frame_budget ||
+                        waited >= calibration_timeout_ms) {
+                        signal_recovery("Active piece remained unlocalized after " +
+                            std::to_string(calibration_frame_budget) + " calibration frames.");
                         continue;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1204,8 +1219,8 @@ int run_live_bot(const LiveConfig& config) {
                     active_piece_state = *observation.active;
                     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::now() - action_cycle_started).count();
-                    if (elapsed >= 167 || action_cycle_attempts >= 10u) {
-                        signal_recovery("Hard-drop did not lock within the ten-frame calibration budget.");
+                    if (elapsed >= 1530 || action_cycle_attempts >= 10u) {
+                        signal_recovery("Hard-drop did not lock within the 90-frame calibration budget.");
                         continue;
                     }
                     std::cout << "[CalibrationDLL] status=0 old_piece_still_active; safe retry="
