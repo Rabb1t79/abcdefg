@@ -46,6 +46,11 @@ SearchConfig make_search_config(const LiveConfig& config) {
     search.beam_width = std::max(1, config.beam_width);
     search.strategy = Strategy::Tetris;
     search.hold_enabled = config.allow_hold;
+    // Live play should not burn a useful current piece for a negligible
+    // evaluator difference. The planner adds a further penalty when HOLD
+    // would sacrifice an immediate line clear.
+    search.hold_min_diff = std::max(
+        500, strategy_settings(search.strategy).hold_min_diff);
     search.use_top_evaluator = config.use_top_evaluator;
     search.require_direct_harddrop_for_root = true;
     return search;
