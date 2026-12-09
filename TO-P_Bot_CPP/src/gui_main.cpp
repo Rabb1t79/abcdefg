@@ -174,8 +174,9 @@ void start_or_toggle(AppState* state) {
         state->control->speed_percent.store(speeds[std::clamp(speed_index, 0, 5)]);
         const int depth_index = static_cast<int>(SendMessageW(state->depthCombo, CB_GETCURSEL, 0, 0));
         state->config.search_depth = depth_index == 1 ? 3 : 2;
-        // Every primitive is individually verified by Calibration.dll.
-        state->config.batch_execution = false;
+        // Group at most four same-direction horizontal cells, then verify the
+        // observed endpoint. Rotations, HOLD and hard-drop remain isolated.
+        state->config.batch_execution = true;
         state->config.beam_width = 8;
         state->config.control = state->control;
         state->control->command.store(static_cast<int>(topbot::LiveCommand::Toggle));
@@ -267,7 +268,7 @@ void create_ui(AppState* state) {
     state->modeCombo = make_control(state->window, instance, L"COMBOBOX", L"",
         CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 765, 14, 160, 130, kIdMode);
     SendMessageW(state->modeCombo, CB_ADDSTRING, 0,
-        reinterpret_cast<LPARAM>(L"逐步校准（每个动作单独核查）"));
+        reinterpret_cast<LPARAM>(L"连续分段（最多4格后核验）"));
     SendMessageW(state->modeCombo, CB_SETCURSEL, 0, 0);
     EnableWindow(state->modeCombo, FALSE);
 
@@ -289,8 +290,8 @@ void create_ui(AppState* state) {
         WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL |
         ES_NOHIDESEL | WS_TABSTOP, 18, 166, 910, 430, kIdLog);
     append_log(state, "[GUI] TO-P Bot 控制面板已就绪。");
-    append_log(state, "[GUI] 已启用逐动作校准：移动、旋转、HOLD、强降均须核查后放行。");
-    append_log(state, "[GUI] 移动/旋转最多校准 10 帧；HOLD 60 帧，强降锁定 90 帧。");
+    append_log(state, "[GUI] 已启用连续分段：同方向横移最多4格一组，每组后视觉核验。");
+    append_log(state, "[GUI] 旋转、HOLD、强降仍单独核查；HOLD最多60帧，强降锁定最多180帧。");
     append_log(state, "[GUI] 校准时限从输入完成后开始；无法确认时保护性停止，不盲目继续。");
 }
 
