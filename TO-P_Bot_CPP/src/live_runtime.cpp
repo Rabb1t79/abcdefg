@@ -737,6 +737,10 @@ int run_live_bot(const LiveConfig& config) {
         request.rotation_attempt = for_action &&
             (pending_action == Action::RotateCW || pending_action == Action::RotateCCW);
         request.target = active_plan->placement;
+        if (!for_action && action_cycle_action && active_piece_state) {
+            // Read-only confirmation after a mismatch; no key is sent.
+            request.expected_state = active_piece_state;
+        }
         if (for_action && pending_action) {
             request.expected_action = *pending_action;
             if (*pending_action == Action::Hold) {
@@ -778,8 +782,7 @@ int run_live_bot(const LiveConfig& config) {
         vision_after_sequence = request.after_sequence;
         last_vision_sequence = request.after_sequence;
         wait_samples = 0;
-        pending_started = for_action && action_cycle_action
-            ? action_cycle_started : Clock::now();
+        pending_started = action_cycle_action ? action_cycle_started : Clock::now();
         last_wait_report = Clock::now();
         last_wait_report_ms = coordinator.logical_elapsed_ms();
         vision_lane.request(request);
@@ -838,11 +841,15 @@ int run_live_bot(const LiveConfig& config) {
             return false;
         }
 
-        if (!action_cycle_action || *action_cycle_action != action) {
-            action_cycle_action = action;
+        if (!action_cycle_action) {
             action_cycle_started = Clock::now();
             action_cycle_attempts = 0;
         }
+        if (action_cycle_attempts >= 10u) {
+            error = "Ten-frame correction budget exhausted for this action cycle.";
+            return false;
+        }
+        action_cycle_action = action;
         ++action_cycle_attempts;
         pending_action = action;
         pending_before_state = active_piece_state;
@@ -1178,6 +1185,8 @@ int run_live_bot(const LiveConfig& config) {
                     route_ready = false;
                     route_after_observation.reset();
                     current_plan_job_id = 0;
+                    action_cycle_action.reset();
+                    action_cycle_attempts = 0;
                     if (!correction_pending)
                         enter_correction("HOLD did not switch the active piece; retain current piece and disable HOLD for it");
                     synchronize_after_correction();
@@ -1288,7 +1297,25 @@ int run_live_bot(const LiveConfig& config) {
                         std::cout << "Pause completed at a visually confirmed lock boundary. State is retained.\n";
                     }
                 } else if (route_waiting) {
+                    if (action_cycle_action && !observation.board_match) {
+                        signal_recovery("Calibration.dll could not reconcile the settled board during correction.");
+                        continue;
+                    }
                     active_piece_state = *observation.active;
+                    if (action_cycle_action && observation.calibration_status != 1 &&
+                        observation.route_computed && observation.route &&
+                        observation.route->empty()) {
+                        route_after_observation = std::move(observation.route);
+                        route_ready = false;
+                        route_waiting = false;
+                        if (!request_active_observation(false))
+                            signal_recovery("Could not queue the read-only confirmation after correction.");
+                        continue;
+                    }
+                    if (action_cycle_action && observation.calibration_status == 1) {
+                        action_cycle_action.reset();
+                        action_cycle_attempts = 0;
+                    }
                     if (!observation.route_computed) {
                         if (!active_plan) {
                             route_waiting = false;
@@ -1312,6 +1339,8 @@ int run_live_bot(const LiveConfig& config) {
                         route_ready = false;
                         route_after_observation.reset();
                         current_plan_job_id = 0;
+                        action_cycle_action.reset();
+                        action_cycle_attempts = 0;
                         enter_correction("current target unreachable from observed position");
                         synchronize_after_correction();
                     } else {
@@ -1446,8 +1475,17 @@ int run_live_bot(const LiveConfig& config) {
                     pending_action.reset();
                     pending_before_state.reset();
                     verification_pending = false;
-                    action_cycle_action.reset();
-                    action_cycle_attempts = 0;
+                    if (observation.calibration_status == 1) {
+                        action_cycle_action.reset();
+                        action_cycle_attempts = 0;
+                    } else if (route_after_observation &&
+                               route_after_observation->empty()) {
+                        route_ready = false;
+                        if (!request_active_observation(false)) {
+                            signal_recovery("Could not queue the read-only confirmation after a mismatched action.");
+                            continue;
+                        }
+                    }
                     if (completed_action == Action::Hold)
                         hold_used_for_piece = true;
                 }
