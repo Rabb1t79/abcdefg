@@ -354,6 +354,7 @@ int run_live_bot(const LiveConfig& config) {
     std::uint32_t rotation_tap_ms = std::max<std::uint32_t>(20, base_timing.default_hold_ms);
     std::uint32_t hold_tap_ms = base_timing.hold_key_ms;
     std::uint32_t hard_drop_tap_ms = base_timing.hard_drop_hold_ms;
+    Frame frame_buffer; // reusable RGB buffer; avoids a 1.4MB allocation per verification
 
     auto signal_recovery = [&](const std::string& reason) {
         modules.release_all();
@@ -464,7 +465,7 @@ int run_live_bot(const LiveConfig& config) {
         }
 
         if (!initialized) {
-            Frame frame;
+            Frame& frame = frame_buffer;
             const auto capture_begin = Clock::now();
             if (!capture.capture(frame, &error)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(config.poll_interval_ms));
@@ -527,7 +528,7 @@ int run_live_bot(const LiveConfig& config) {
 
         if (verification_pending && pending_action && active_plan && manager) {
             const auto check_begin = Clock::now();
-            Frame frame;
+            Frame& frame = frame_buffer;
             if (!capture.capture(frame, &error)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
@@ -567,7 +568,7 @@ int run_live_bot(const LiveConfig& config) {
                 calibration_trace.write(calibration_record(
                     verification_step, *pending_action, "budget_overrun_recheck",
                     detected ? &*detected : nullptr, elapsed_us, observed_board));
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 continue;
             }
 
@@ -575,7 +576,7 @@ int run_live_bot(const LiveConfig& config) {
                 calibration_trace.write(calibration_record(
                     verification_step, *pending_action, "active_piece_not_localized",
                     nullptr, elapsed_us, observed_board));
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 continue;
             }
 
@@ -644,7 +645,9 @@ int run_live_bot(const LiveConfig& config) {
                     calibration_trace.write(calibration_record(
                         verification_step, completed_action, "awaiting_second_stationary_sample",
                         &*detected, elapsed_us, observed_board));
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    // Wait for a new display refresh before concluding that a tap did nothing.
+                    // This wait is not part of the bounded CPU-side verification sample.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
                     continue;
                 }
                 if (completed_action == Action::Left || completed_action == Action::Right)
@@ -758,7 +761,7 @@ int run_live_bot(const LiveConfig& config) {
         if (!route) {
             diagnostics.event("calibration_route_unreachable", manager->state(),
                 "no verified route from the latest observed piece position; waiting for next visual sample");
-            Frame frame;
+            Frame& frame = frame_buffer;
             if (capture.capture(frame, nullptr)) {
                 const auto board = recognizer.read_board(frame);
                 const auto located = recognizer.detect_active_piece(
@@ -769,7 +772,7 @@ int run_live_bot(const LiveConfig& config) {
                     std::string(1, to_char(active_plan->action_piece)) +
                     " localized=" + std::string(located ? "1" : "0") + "\n" + board.render());
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
             continue;
         }
 
