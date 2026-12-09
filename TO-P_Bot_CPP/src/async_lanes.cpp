@@ -282,6 +282,7 @@ void AsyncVisionLane::run() {
                     ? request_copy->fallback_hint->y : kSpawnY;
                 calibration_request.fallback_rotation = request_copy->fallback_hint
                     ? request_copy->fallback_hint->rotation : 0;
+                calibration_request.fallback_target_y = request_copy->fallback_target_y;
                 calibration_request.fallback_last_action_rotation =
                     request_copy->fallback_hint &&
                     request_copy->fallback_hint->last_action_rotation ? 1u : 0u;

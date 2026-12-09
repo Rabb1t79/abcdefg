@@ -144,8 +144,23 @@ TOPBOT_MODULE_API int32_t topbot_calibration_check(
             return static_cast<int32_t>(output->status);
         }
 
-        // If the old piece is still active, hard-drop did not lock. This is
-        // the only mismatch state where resending hard-drop is safe.
+        // If the active field already equals the predicted post-lock board,
+        // the piece is settled even if the next active piece has not spawned
+        // visibly yet. Mark the lock boundary and wait for the spawn; never
+        // repeat hard-drop in this state.
+        if (observed == settled) {
+            output->lock_found = 1u;
+            output->board_match = 1u;
+            output->status = 2u;
+            write_rows(observed, output->actual_settled_rows);
+            return 2;
+        }
+
+        // A retry is safe only while the original piece is still clearly
+        // above its planned landing row. Once it reaches the landing row the
+        // image alone cannot distinguish a locked piece from an active piece
+        // resting on the floor, so return "pending" and let the ten-frame
+        // deadline protect the next piece from a duplicate hard-drop.
         if (request->fallback_valid) {
             const Board previous_settled = read_rows(request->fallback_settled_rows);
             const Piece previous_piece = static_cast<Piece>(request->fallback_piece);
@@ -155,7 +170,8 @@ TOPBOT_MODULE_API int32_t topbot_calibration_check(
                 request->fallback_last_action_rotation != 0u};
             const auto previous_active = calibration->recognizer.detect_active_piece(
                 frame, observed, previous_settled, previous_piece, previous_hint);
-            if (previous_active) {
+            if (previous_active &&
+                previous_active->y + 1 < request->fallback_target_y) {
                 fill_active(*output, *previous_active);
                 fill_diff(*output, previous_settled,
                           without_active_piece(observed, *previous_active));

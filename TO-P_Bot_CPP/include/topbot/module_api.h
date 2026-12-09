@@ -207,6 +207,7 @@ typedef struct TopbotCalibrationRequest {
     int32_t fallback_x;
     int32_t fallback_y;
     int32_t fallback_rotation;
+    int32_t fallback_target_y;
     uint32_t fallback_last_action_rotation;
     uint16_t settled_rows[22];
     uint16_t fallback_settled_rows[22];

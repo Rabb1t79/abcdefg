@@ -52,6 +52,7 @@ struct VisionRequest {
     std::optional<PieceState> hint;
     std::optional<Piece> fallback_piece;
     std::optional<PieceState> fallback_hint;
+    int fallback_target_y{0};
     std::optional<Board> fallback_settled_board;
     Action expected_action{Action::Left};
     std::optional<PieceState> expected_state;

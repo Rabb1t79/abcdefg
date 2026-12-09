@@ -769,6 +769,7 @@ int run_live_bot(const LiveConfig& config) {
             if (manager->state().current_piece) {
                 request.fallback_piece = *manager->state().current_piece;
                 request.fallback_hint = pending_before_state;
+                request.fallback_target_y = active_plan->placement.state.y;
                 request.fallback_settled_board = manager->state().board;
             }
         }
@@ -1107,8 +1108,6 @@ int run_live_bot(const LiveConfig& config) {
                         (capture_error.empty() ? "" : " capture_error=" + capture_error));
                     last_wait_report = now;
                 }
-                if (waited >= 300 && !correction_pending)
-                    enter_correction("vision result delayed; freeze planner timers until fresh state is observed");
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             } else {
                 last_vision_sequence = observation.sequence;
