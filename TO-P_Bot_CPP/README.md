@@ -5,11 +5,15 @@ This is a Windows C++17 TO-P bot focused first on reliable basic play: move, rot
 The live executable loads four independent native DLLs from the same directory:
 
 - **TopBot.Input.dll** — keyboard input ownership. One worker serializes key-down, hold, key-up, cancellation and completion events.
-- **TopBot.Movement.dll** — movement skills. It turns one validated movement primitive at a time into a timed input pulse; the Host decides the next primitive only after visual feedback.
+- **TopBot.Movement.dll** — movement skills. It converts a validated placement route into one timed input batch. The default GUI mode sends the route continuously and verifies the board at the lock boundary; stepwise calibration remains available.
 - **TopBot.Reflex.dll** — brainstem. It validates command IDs, pulse ordering, key-down/key-up pairing and execution deadlines.
 - **TopBot.Lifecycle.dll** — heart. It owns the session lifecycle state and watchdog heartbeat, and latches recovery if the Host stops making progress.
 
-topbot_live.exe is the lifecycle composition root. It owns the authoritative game model, the current planner, the module instances and the handoff between pieces. Cross-DLL communication uses a versioned C ABI with fixed-width POD records; C++ containers, strings and exceptions never cross the boundary.
+## Windows GUI
+
+Run `topbot_gui.exe` from the extracted package. The panel includes the game-window title keyword, movement speed, search depth, execution mode, start/pause, exit and a separate scrollable runtime-log pane. The default is continuous batch movement at 150% input timing with depth 2 and beam width 8. Pausing waits for the current piece to lock and the next board state to be visually confirmed. Use stepwise calibration mode when investigating individual key pulses.
+
+topbot_gui.exe is the recommended Windows launcher and presents the controls and live console output in one window. topbot_live.exe remains available as the console/debug launcher. Both use the same lifecycle composition root and the same native modules. Cross-DLL communication uses a versioned C ABI with fixed-width POD records; C++ containers, strings and exceptions never cross the boundary.
 
 ## Runtime behavior — concurrent lanes
 
@@ -20,7 +24,7 @@ The Host runs separate asynchronous lanes rather than a single action/verify/rep
 - **Planner lane:** two workers calculate the current placement and pre-plan the following piece. The next-piece plan starts while the current piece is still being moved and checked.
 - **Logger lane:** writes board snapshots and timing records away from the control path.
 
-The Host starts from a fresh empty single-player field. After every physical action, the Vision lane publishes the observed active-piece position and a route calculated from that position. A missed, short or overlong horizontal pulse therefore changes the next command rather than poisoning the remainder of a stale route. HOLD is limited to one attempt per piece cycle and is visually verified.
+The Host starts from a fresh empty single-player field. In the default continuous mode, the Host first localizes the active piece and validates a complete route, then Input.dll sends the route as one asynchronous batch. Vision keeps capturing while that batch runs; after the next piece appears, the Host reconciles the actual settled board before using the next plan. The optional stepwise calibration mode retains one-action-at-a-time visual verification. HOLD is limited to one attempt per piece cycle and is visually verified separately.
 
 ### Coordinated correction and time
 
@@ -28,8 +32,8 @@ All planner jobs carry a coordinator **epoch**. Under normal operation, input, v
 
 1. The planner's logical clock is frozen and in-flight results from the old epoch are invalidated.
 2. The Vision lane keeps capturing so the controller can obtain a fresh position.
-3. The Input lane is used only for the required corrective primitive; it does not continue a stale command batch.
-4. Once the corrected position is observed and the corrective route is recomputed, the coordinator advances the epoch and resumes the other lanes from that synchronized state.
+3. In continuous mode, the current route batch is allowed to reach its lock boundary; stale plans are not reused after an unexpected result.
+4. The actual settled board is adopted, old-epoch planner results are discarded, and the next plan is started from the reconciled state.
 
 This prevents a delayed lane from making the other lanes start their timers late or applying results computed before the correction. A 10ms budget is measured for each accepted visual compute sample: capture, board recognition, active-piece localization and route search. Over-budget samples are rejected and retried. Waiting for the game's next displayed frame is separate from that compute budget; Windows desktop presentation is not hard real-time.
 
@@ -61,7 +65,8 @@ Requires CMake 3.20+ and a C++17 compiler. The repository's **TO-P Bot C++ Windo
 
 Keep these files together when running:
 
-- topbot_live.exe
+- topbot_gui.exe
+- topbot_live.exe (console/debug launcher)
 - TopBot.Input.dll
 - TopBot.Movement.dll
 - TopBot.Reflex.dll
