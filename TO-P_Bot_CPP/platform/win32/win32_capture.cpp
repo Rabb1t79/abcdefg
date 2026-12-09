@@ -51,6 +51,25 @@ std::uint64_t steady_ms() {
 Win32WindowCapture::Win32WindowCapture(std::wstring title_token)
     : title_token_(lower_copy(std::move(title_token))) {}
 
+Win32WindowCapture::~Win32WindowCapture() {
+    release_capture_resources();
+}
+
+void Win32WindowCapture::release_capture_resources() noexcept {
+    if (memory_dc_ && previous_bitmap_)
+        SelectObject(static_cast<HDC>(memory_dc_), static_cast<HGDIOBJ>(previous_bitmap_));
+    if (bitmap_) DeleteObject(static_cast<HBITMAP>(bitmap_));
+    if (memory_dc_) DeleteDC(static_cast<HDC>(memory_dc_));
+    if (screen_dc_) ReleaseDC(nullptr, static_cast<HDC>(screen_dc_));
+    screen_dc_ = nullptr;
+    memory_dc_ = nullptr;
+    bitmap_ = nullptr;
+    previous_bitmap_ = nullptr;
+    bits_ = nullptr;
+    capture_width_ = 0;
+    capture_height_ = 0;
+}
+
 bool Win32WindowCapture::locate(std::string* error) {
     FindContext context{title_token_, nullptr};
     EnumWindows(enum_windows_proc, reinterpret_cast<LPARAM>(&context));
@@ -100,51 +119,71 @@ bool Win32WindowCapture::capture(Frame& frame, std::string* error) {
         return false;
     }
 
-    HDC screen = GetDC(nullptr);
-    if (!screen) {
-        if (error) *error = "GetDC(screen) failed.";
-        return false;
+    // Keep the GDI DC and top-down DIB alive across frames to reduce
+    // per-verification allocation latency and jitter.
+    if (!screen_dc_) {
+        screen_dc_ = GetDC(nullptr);
+        if (!screen_dc_) {
+            if (error) *error = "GetDC(screen) failed.";
+            return false;
+        }
     }
-    HDC memory = CreateCompatibleDC(screen);
-    if (!memory) {
-        ReleaseDC(nullptr, screen);
-        if (error) *error = "CreateCompatibleDC failed.";
-        return false;
+    if (!memory_dc_) {
+        memory_dc_ = CreateCompatibleDC(static_cast<HDC>(screen_dc_));
+        if (!memory_dc_) {
+            if (error) *error = "CreateCompatibleDC failed.";
+            return false;
+        }
+    }
+    if (!bitmap_ || capture_width_ != width || capture_height_ != height) {
+        if (bitmap_) {
+            if (previous_bitmap_)
+                SelectObject(static_cast<HDC>(memory_dc_), static_cast<HGDIOBJ>(previous_bitmap_));
+            DeleteObject(static_cast<HBITMAP>(bitmap_));
+            bitmap_ = nullptr;
+            previous_bitmap_ = nullptr;
+            bits_ = nullptr;
+        }
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* dib_bits = nullptr;
+        const HBITMAP dib = CreateDIBSection(static_cast<HDC>(screen_dc_), &info,
+                                              DIB_RGB_COLORS, &dib_bits, nullptr, 0);
+        if (!dib || !dib_bits) {
+            if (dib) DeleteObject(dib);
+            if (error) *error = "CreateDIBSection failed.";
+            return false;
+        }
+        const HGDIOBJ old = SelectObject(static_cast<HDC>(memory_dc_), dib);
+        if (!old || old == HGDI_ERROR) {
+            DeleteObject(dib);
+            if (error) *error = "SelectObject(DIB) failed.";
+            return false;
+        }
+        bitmap_ = dib;
+        previous_bitmap_ = old;
+        bits_ = dib_bits;
+        capture_width_ = width;
+        capture_height_ = height;
     }
 
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height; // top-down DIB
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bitmap || !bits) {
-        if (bitmap) DeleteObject(bitmap);
-        DeleteDC(memory);
-        ReleaseDC(nullptr, screen);
-        if (error) *error = "CreateDIBSection failed.";
-        return false;
-    }
-    HGDIOBJ old = SelectObject(memory, bitmap);
-    const BOOL copied = BitBlt(memory, 0, 0, width, height, screen,
-                               origin.x, origin.y, SRCCOPY | CAPTUREBLT);
-    if (!copied) {
-        SelectObject(memory, old);
-        DeleteObject(bitmap);
-        DeleteDC(memory);
-        ReleaseDC(nullptr, screen);
+    if (!BitBlt(static_cast<HDC>(memory_dc_), 0, 0, width, height,
+                static_cast<HDC>(screen_dc_), origin.x, origin.y, SRCCOPY | CAPTUREBLT)) {
         if (error) *error = "BitBlt screen capture failed. Keep the game visible and in front.";
         return false;
     }
 
-    const auto* bgra = static_cast<const std::uint8_t*>(bits);
+    const auto* bgra = static_cast<const std::uint8_t*>(bits_);
     frame.width = width;
     frame.height = height;
     frame.pixels.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u);
-    for (std::size_t i = 0, j = 0; i < static_cast<std::size_t>(width) * static_cast<std::size_t>(height); ++i, j += 4u) {
+    const std::size_t pixel_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    for (std::size_t i = 0, j = 0; i < pixel_count; ++i, j += 4u) {
         frame.pixels[i * 3u] = bgra[j + 2u];
         frame.pixels[i * 3u + 1u] = bgra[j + 1u];
         frame.pixels[i * 3u + 2u] = bgra[j];
@@ -152,10 +191,6 @@ bool Win32WindowCapture::capture(Frame& frame, std::string* error) {
     frame.sequence = ++sequence_;
     frame.captured_at_ms = steady_ms();
 
-    SelectObject(memory, old);
-    DeleteObject(bitmap);
-    DeleteDC(memory);
-    ReleaseDC(nullptr, screen);
     return true;
 }
 
@@ -163,6 +198,8 @@ bool Win32WindowCapture::capture(Frame& frame, std::string* error) {
 #else
 namespace topbot {
 Win32WindowCapture::Win32WindowCapture(std::wstring title_token) : title_token_(std::move(title_token)) {}
+Win32WindowCapture::~Win32WindowCapture() = default;
+void Win32WindowCapture::release_capture_resources() noexcept {}
 bool Win32WindowCapture::locate(std::string* error) { if (error) *error = "Win32 capture is only available on Windows."; return false; }
 bool Win32WindowCapture::bring_to_front(std::string* error) { if (error) *error = "Win32 capture is only available on Windows."; return false; }
 bool Win32WindowCapture::is_foreground() const noexcept { return false; }

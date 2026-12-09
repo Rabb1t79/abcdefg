@@ -57,6 +57,9 @@ public:
     bool submit_placement(const Plan& plan, std::uint64_t command_id,
                           const ModuleTiming& timing = {},
                           std::string* error = nullptr);
+    bool submit_action(Action action, Piece piece, std::uint64_t command_id,
+                       std::uint64_t state_version, const ModuleTiming& timing = {},
+                       std::string* error = nullptr);
     ModulePollResult poll();
     void cancel() noexcept;
     void release_all() noexcept;

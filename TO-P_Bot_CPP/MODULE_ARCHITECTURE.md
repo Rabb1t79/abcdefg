@@ -56,18 +56,21 @@ The Host is the only owner of the authoritative C++ GameState. DLLs receive copi
 
 The live flow is:
 
-1. Bootstrap the initial piece and initial Next queue from a fresh empty game.
-2. Build a candidate placement and validate its route against the current model.
-3. Start the next-piece preplan on a worker while the current movement batch is executing.
-4. Submit the placement to Movement; Movement compiles it; Input serializes the pulses.
-5. Reflex checks input events asynchronously. The Host continues polling lifecycle/input events and refreshing Next preview independently.
-6. After hard-drop input completion and the post-drop settle interval, the Host commits the predicted model transition and advances the state version.
+1. Bootstrap the first active piece and initial Next queue from a fresh empty game.
+2. Select a target placement from the model.
+3. Submit exactly one primitive to Movement/Input.
+4. After input completion, capture one fresh frame and locate the active piece by color against the known settled board.
+5. Recompute the route from the observed x/y/rotation. Repeat until the target placement is reachable without further lateral/rotation actions.
+6. Send hard drop as a separate primitive. Wait for the next piece to appear, locate it, remove its cells from the observed board, and adopt the remaining observed settled field.
+7. Only then advance the current-piece/queue/HOLD state and plan the next piece.
 
-The screenshot pipeline is not called after every move or lock and does not gate placement commit. The Next panel is still read by a background scanner at a low rate because the piece sequence is not otherwise exposed to the current process. F8 is a manual visual diagnostic.
+HOLD is latched once per active-piece cycle. Its switch is visually verified before any movement is sent. The low-frequency Next scanner remains an independent queue source; it does not control movement.
+
+Each accepted verification sample is limited to a 10ms wall-clock budget from the start of capture through board recognition, active-piece matching and decision. An over-budget sample is recorded and rejected; no following movement is issued from that sample. The board snapshot is written on a background logger thread to avoid blocking the control path.
 
 ## State and score semantics
 
-The Host records predicted_lock_committed. It does not call it externally verified because SendInput cannot prove that the game accepted the event or locked the piece. Continuous native game-state access / an independent board auditor is a future Sensor integration, not part of these four control DLLs.
+The Host records visual lock confirmation only after the next active piece is recognized and the settled board has been extracted from the same frame. If this observed board differs from the predicted transition, the observed board is adopted and the discrepancy is logged. This remains a screen-based observer rather than a game-native state API.
 
 planner_score is an internal placement evaluation. predicted_game_points is the model's estimate of in-game points from the transition rules. The actual TO-P HUD score is not yet read.
 

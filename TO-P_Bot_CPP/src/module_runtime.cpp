@@ -336,6 +336,87 @@ bool NativeModuleRuntime::submit_placement(const Plan& plan, std::uint64_t comma
 #endif
 }
 
+bool NativeModuleRuntime::submit_action(Action action, Piece piece,
+                                           std::uint64_t command_id,
+                                           std::uint64_t state_version,
+                                           const ModuleTiming& timing,
+                                           std::string* error) {
+#ifdef _WIN32
+    if (!loaded() || command_id == 0 || state_version == 0) {
+        if (error) *error = "Native modules are not initialized or the action identity is invalid.";
+        return false;
+    }
+    if (impl_->last_state == ModuleExecutionState::WaitingAccept ||
+        impl_->last_state == ModuleExecutionState::Running) {
+        if (error) *error = "The previous native input action is still active.";
+        return false;
+    }
+
+    std::array<std::uint32_t, 1> route{};
+    TopbotMovementIntent intent{};
+    intent.struct_size = sizeof(intent);
+    intent.piece_type = static_cast<std::uint32_t>(piece);
+    if (action == Action::Hold) {
+        intent.use_hold = 1u;
+    } else if (action == Action::HardDrop) {
+        intent.append_hard_drop = 1u;
+    } else if (action <= Action::RotateCCW) {
+        route[0] = static_cast<std::uint32_t>(action);
+        intent.route_count = 1u;
+        intent.route_actions = route.data();
+    } else {
+        if (error) *error = "Unsupported calibrated movement action.";
+        return false;
+    }
+
+    TopbotMovementConfig config{};
+    config.struct_size = sizeof(config);
+    config.default_hold_ms = timing.default_hold_ms;
+    config.hold_key_ms = timing.hold_key_ms;
+    config.i_rotation_hold_ms = timing.i_rotation_hold_ms;
+    config.hard_drop_hold_ms = timing.hard_drop_hold_ms;
+    config.inter_action_gap_ms = timing.inter_action_gap_ms;
+    config.rotation_gap_ms = timing.rotation_gap_ms;
+    config.post_rotation_settle_ms = timing.post_rotation_settle_ms;
+    config.post_drop_settle_ms = timing.post_drop_settle_ms;
+
+    std::array<TopbotInputPulse, 4> pulses{};
+    std::uint32_t pulse_count = 0;
+    const auto compiled = impl_->movement_compile(
+        &intent, &config, pulses.data(), static_cast<std::uint32_t>(pulses.size()), &pulse_count);
+    if (compiled != 0 || pulse_count != 1u) {
+        if (error) *error = "Movement.dll failed to compile exactly one calibrated action pulse.";
+        return false;
+    }
+
+    const std::uint32_t action_budget =
+        pulses[0].hold_ms + pulses[0].gap_after_ms + 900u;
+    const auto submitted = impl_->input_submit(impl_->input, command_id, pulses.data(), 1u);
+    if (submitted != 0) {
+        if (error) *error = "Input.dll rejected the calibrated action (code " +
+                            std::to_string(submitted) + ").";
+        return false;
+    }
+    const auto reflex = impl_->reflex_begin(
+        impl_->reflex, command_id, state_version, 1u, action_budget);
+    if (reflex != 0) {
+        (void)impl_->input_cancel(impl_->input, command_id);
+        if (error) *error = "Reflex.dll rejected the calibrated action (code " +
+                            std::to_string(reflex) + ").";
+        return false;
+    }
+    impl_->command_id = command_id;
+    impl_->last_state = ModuleExecutionState::WaitingAccept;
+    impl_->protocol_failed = false;
+    impl_->protocol_error.clear();
+    return true;
+#else
+    (void)action; (void)piece; (void)command_id; (void)state_version; (void)timing;
+    if (error) *error = "Native DLL execution requires Windows.";
+    return false;
+#endif
+}
+
 ModulePollResult NativeModuleRuntime::poll() {
     ModulePollResult result;
 #ifdef _WIN32

@@ -213,7 +213,7 @@ std::vector<Placement> enumerate_placements(const Board& board, Piece piece, std
 std::optional<std::vector<Action>> harddrop_route(const Board& board, Piece piece,
                                                   const PieceState& start, const Placement& target) {
     if (start.piece!=piece || !fits(board,piece,start.rotation,start.x,start.y)) return std::nullopt;
-    StateKey root{start.rotation,start.x,start.y,0};
+    StateKey root{start.rotation,start.x,start.y,start.last_action_rotation ? 1 : 0};
     std::deque<StateKey> queue{root};
     std::set<StateKey> seen{root};
     std::map<StateKey,Parent> parents;

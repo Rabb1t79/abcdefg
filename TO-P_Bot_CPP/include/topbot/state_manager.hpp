@@ -18,6 +18,8 @@ public:
     explicit StateManager(GameState initial = {});
     const GameState& state() const noexcept { return state_; }
     bool commit_lock(const Plan& plan, std::string* error = nullptr);
+    bool commit_lock_observed(const Plan& plan, const Board& observed_settled,
+                              std::string* error = nullptr);
     bool refresh_next_queue(const std::vector<Piece>& observed, std::string* error = nullptr);
     ReconcileResult observe(const Observation& observation, int required_stable_frames = 3);
     bool accept_recovery(const Observation& observation, std::string* error = nullptr);

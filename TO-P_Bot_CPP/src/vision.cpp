@@ -274,4 +274,75 @@ std::optional<SpawnDetection> BoardRecognizer::detect_trusted_spawn(
     return best;
 }
 
+
+std::optional<PieceState> BoardRecognizer::detect_active_piece(
+    const Frame& frame, const Board& observed_board, const Board& settled_board,
+    Piece expected_piece, std::optional<PieceState> hint) const {
+    if (!frame.valid()) return std::nullopt;
+
+    // Only inspect newly occupied cells. This avoids classifying all settled
+    // cells and keeps the hot path small enough for the per-action time budget.
+    std::vector<Point> colored_cells;
+    colored_cells.reserve(8);
+    for (int y = kHiddenRows; y < kBoardHeight; ++y) {
+        for (int x = 0; x < kBoardWidth; ++x) {
+            if (!observed_board.occupied(x, y) || settled_board.occupied(x, y))
+                continue;
+            const auto rgb = sample_board_cell(frame, Point{x, y});
+            if (!rgb) continue;
+            const auto color = classify_color(*rgb);
+            if (color && *color == expected_piece)
+                colored_cells.push_back(Point{x, y});
+        }
+    }
+    if (colored_cells.size() < 2 || colored_cells.size() > 12)
+        return std::nullopt;
+
+    const auto has_cell = [&colored_cells](Point p) {
+        return std::find(colored_cells.begin(), colored_cells.end(), p) != colored_cells.end();
+    };
+    std::optional<PieceState> best;
+    int best_score = std::numeric_limits<int>::min();
+
+    // The piece may be partially inside the hidden rows after a rotation kick.
+    // All visible minos must match; at least two visible minos are required.
+    for (int rotation = 0; rotation < 4; ++rotation) {
+        for (int y = 0; y < kBoardHeight; ++y) {
+            for (int x = -3; x < kBoardWidth; ++x) {
+                if (!fits(settled_board, expected_piece, rotation, x, y))
+                    continue;
+                int visible = 0;
+                int matched = 0;
+                for (const auto local : shape(expected_piece, rotation)) {
+                    const Point cell{x + local.x, y + local.y};
+                    if (cell.y < kHiddenRows) continue;
+                    ++visible;
+                    if (has_cell(cell)) ++matched;
+                }
+                if (visible < 2 || matched != visible)
+                    continue;
+
+                const int extra = static_cast<int>(colored_cells.size()) - matched;
+                int distance = 0;
+                if (hint) {
+                    distance = std::abs(x - hint->x) + std::abs(y - hint->y) * 2;
+                    int rotation_distance = std::abs(rotation - ((hint->rotation % 4 + 4) % 4));
+                    rotation_distance = std::min(rotation_distance, 4 - rotation_distance);
+                    distance += rotation_distance * 3;
+                } else {
+                    distance = std::abs(x - kSpawnX) + std::abs(y - kSpawnY);
+                }
+                const int score = matched * 100 - extra * 12 - distance;
+                if (score > best_score) {
+                    best_score = score;
+                    const bool last_rotation = hint && hint->last_action_rotation &&
+                        rotation == ((hint->rotation % 4 + 4) % 4);
+                    best = PieceState{expected_piece, rotation, x, y, last_rotation};
+                }
+            }
+        }
+    }
+    return best;
+}
+
 } // namespace topbot

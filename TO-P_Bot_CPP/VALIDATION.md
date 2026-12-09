@@ -20,7 +20,9 @@ The feature branch feat/tetris-native-modules-phase1 now contains four DLL targe
 - TopBot.Reflex.dll
 - TopBot.Lifecycle.dll
 
-The Host dynamically loads all four, validates ABI v1, submits movement batches asynchronously, drains ordered input events, and advances the internal predicted game state after sequence completion plus the post-drop settle interval. The Next preview is refreshed by a low-frequency background scanner. Ordinary movement and lock progression do not wait for screenshots.
+The Host dynamically loads all four and validates ABI v1. The controller now submits one primitive at a time, drains the input event, captures the board, localizes the active piece, and replans from the observed position. HOLD is latched once per piece. After hard drop, the next active piece is identified and the observed settled board is adopted before advancing the model.
+
+A 10ms wall-clock verification budget is enforced for accepted samples. Over-budget samples are logged and rejected; no next movement is issued from them. The capture and recognition timings still require measurement on the target Windows 10 machine.
 
 ## CI status
 
@@ -32,7 +34,9 @@ The latest four-module commits trigger the repository workflow TO-P Bot C++ Wind
 
 - Input.dll completion proves the Windows input sequence was submitted and released; it cannot prove the game processed every key.
 - predicted_game_points is computed by the rules model. The actual game HUD score is not read yet.
-- The Host model advances on the validated input sequence plus configured settle timing. Without an independent game-side state API or board auditor, a missed input may cause model/game divergence.
+- Screen-based active-piece color recognition depends on TO-P rendering and cell sampling thresholds. Real-game validation is required to confirm all piece colors and spawn/rotation states are localized reliably.
+- The 10ms budget is not a hard-real-time promise for Windows or frame presentation. It is a measured acceptance budget; capture overruns are recorded and retried without issuing the next action.
+- The current GDI capture is CPU-based. The RTX 3070 is not used by this path; no CUDA dependency has been added because the 10x22 board matching is small and CPU-resident.
 - The low-frequency Next scanner remains screen-based because no verified native queue interface is available. It does not gate individual movements or locks.
 - The current basic phase uses direct horizontal/rotation routes followed by hard drop. Advanced natural-lock/T-Spin timing and complex soft-drop routes are not part of this first modular implementation.
 - Real Windows 10 TO-P testing is still required for input acceptance, I-piece rotations, HOLD behavior, gravity timing, score agreement and short-run stability.

@@ -74,6 +74,12 @@ public:
                                                        const Board& observed,
                                                        const Board& expected_settled,
                                                        Piece expected_piece) const;
+    // Detect a live active piece by matching its color against the known settled board.
+    std::optional<PieceState> detect_active_piece(const Frame& frame,
+                                                   const Board& observed_board,
+                                                   const Board& settled_board,
+                                                   Piece expected_piece,
+                                                   std::optional<PieceState> hint = std::nullopt) const;
 
     const VisionConfig& config() const noexcept { return config_; }
 

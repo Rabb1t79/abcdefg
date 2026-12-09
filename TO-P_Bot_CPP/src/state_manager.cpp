@@ -41,6 +41,34 @@ bool StateManager::commit_lock(const Plan& plan,std::string* error) {
     return true;
 }
 
+bool StateManager::commit_lock_observed(const Plan& plan,
+                                           const Board& observed_settled,
+                                           std::string* error) {
+    if (plan.based_on_version != state_.version || !state_.current_piece ||
+        plan.root_spawn_piece != *state_.current_piece ||
+        plan.action_piece != plan.placement.state.piece) {
+        if (error) *error = "observed lock commit rejected: plan no longer matches the active state";
+        return false;
+    }
+
+    // The next active piece was recognized against this actual settled field.
+    // Scoring metadata remains model-derived and is logged separately as prediction.
+    state_.board = observed_settled;
+    state_.back_to_back = plan.predicted_transition.back_to_back;
+    state_.combo = plan.predicted_transition.combo;
+    state_.hold = plan.hold_after;
+    if (plan.queue_after.empty()) {
+        state_.current_piece.reset();
+        state_.next_queue.clear();
+    } else {
+        state_.current_piece = plan.queue_after.front();
+        state_.next_queue.assign(plan.queue_after.begin() + 1, plan.queue_after.end());
+    }
+    ++state_.version;
+    reset_observation_stability();
+    return true;
+}
+
 bool StateManager::refresh_next_queue(const std::vector<Piece>& observed,std::string* error) {
     if(observed.empty()) {
         if(error) *error="preview observation is empty; existing queue retained";
