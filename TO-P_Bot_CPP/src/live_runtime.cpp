@@ -1306,7 +1306,9 @@ int run_live_bot(const LiveConfig& config) {
             const std::uint64_t calibration_frame_budget =
                 route_waiting ? 60u :
                 (verification_pending && pending_action == Action::Hold ? 60u :
-                 (verification_pending && pending_action == Action::HardDrop ? 180u : 10u));
+                 (verification_pending && pending_action == Action::HardDrop ? 180u :
+                  (verification_pending && active_plan &&
+                   active_plan->action_piece == Piece::I ? 24u : 10u)));
             constexpr std::uint64_t kWatchdogMsPerFrame = 25u;
             const std::int64_t calibration_timeout_ms =
                 static_cast<std::int64_t>(calibration_frame_budget * kWatchdogMsPerFrame);
@@ -1439,7 +1441,9 @@ int run_live_bot(const LiveConfig& config) {
                     active_plan.reset();
                     expected_after_lock.reset();
                     pending_action.reset();
+                    pending_actions.clear();
                     pending_before_state.reset();
+                    pending_expected_state.reset();
                     verification_pending = false;
                     route_ready = false;
                     route_after_observation.reset();
