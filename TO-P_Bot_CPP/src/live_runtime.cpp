@@ -1218,7 +1218,7 @@ int run_live_bot(const LiveConfig& config) {
                     }
                     active_piece_state = *observation.active;
                     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        Clock::now() - action_cycle_started).count();
+                        Clock::now() - pending_started).count();
                     if (elapsed >= 1530 || action_cycle_attempts >= 10u) {
                         signal_recovery("Hard-drop did not lock within the 90-frame calibration budget.");
                         continue;
