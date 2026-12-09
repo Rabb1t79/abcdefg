@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace topbot {
 
@@ -60,6 +61,10 @@ public:
     bool submit_action(Action action, Piece piece, std::uint64_t command_id,
                        std::uint64_t state_version, const ModuleTiming& timing = {},
                        std::string* error = nullptr);
+    bool submit_actions(const std::vector<Action>& actions, Piece piece,
+                        std::uint64_t command_id, std::uint64_t state_version,
+                        const ModuleTiming& timing = {},
+                        std::string* error = nullptr);
     ModulePollResult poll();
     void cancel() noexcept;
     void release_all() noexcept;
