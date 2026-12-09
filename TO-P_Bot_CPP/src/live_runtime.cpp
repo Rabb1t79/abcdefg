@@ -1334,9 +1334,16 @@ int run_live_bot(const LiveConfig& config) {
                     const PieceState before = pending_before_state.value_or(*observation.active);
                     const PieceState after = *observation.active;
                     active_piece_state = after;
-                    active_piece_state->last_action_rotation =
-                        completed_action == Action::RotateCW ||
-                        completed_action == Action::RotateCCW;
+                    if (completed_action == Action::RotateCW ||
+                        completed_action == Action::RotateCCW) {
+                        // Preserve the recognizer's observed rotation result.
+                        // A failed rotation pulse must not be recorded as a
+                        // successful last-rotation action.
+                        active_piece_state->last_action_rotation =
+                            after.last_action_rotation;
+                    } else {
+                        active_piece_state->last_action_rotation = false;
+                    }
 
                     bool no_effect = false;
                     bool horizontal_deviation = false;
