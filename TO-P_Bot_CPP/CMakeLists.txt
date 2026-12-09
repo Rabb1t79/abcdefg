@@ -22,6 +22,7 @@ add_library(topbot_core
     src/pipeline.cpp
     src/diagnostics.cpp
     src/module_runtime.cpp
+    src/calibration_module.cpp
     src/async_lanes.cpp
     src/vision.cpp
     src/live_runtime.cpp
@@ -51,8 +52,15 @@ endif()
 add_library(topbot_movement SHARED modules/movement/movement.cpp)
 add_library(topbot_reflex SHARED modules/reflex/reflex.cpp)
 add_library(topbot_lifecycle SHARED modules/lifecycle/lifecycle.cpp)
+add_library(topbot_calibration SHARED
+    modules/calibration/calibration.cpp
+    src/types.cpp
+    src/board.cpp
+    src/rules.cpp
+    src/vision.cpp
+)
 
-foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex topbot_lifecycle)
+foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex topbot_lifecycle topbot_calibration topbot_calibration)
     target_include_directories(${module_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(${module_target} PRIVATE cxx_std_17)
     target_compile_definitions(${module_target} PRIVATE TOPBOT_MODULE_BUILD)
@@ -69,13 +77,14 @@ set_target_properties(topbot_input PROPERTIES OUTPUT_NAME "TopBot.Input")
 set_target_properties(topbot_movement PROPERTIES OUTPUT_NAME "TopBot.Movement")
 set_target_properties(topbot_reflex PROPERTIES OUTPUT_NAME "TopBot.Reflex")
 set_target_properties(topbot_lifecycle PROPERTIES OUTPUT_NAME "TopBot.Lifecycle")
+set_target_properties(topbot_calibration PROPERTIES OUTPUT_NAME "TopBot.Calibration")
 
 add_executable(topbot_live src/live_main.cpp)
 target_link_libraries(topbot_live PRIVATE topbot_core)
-add_dependencies(topbot_live topbot_input topbot_movement topbot_reflex topbot_lifecycle)
+add_dependencies(topbot_live topbot_input topbot_movement topbot_reflex topbot_lifecycle topbot_calibration)
 
 if(WIN32)
-    foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex topbot_lifecycle)
+    foreach(module_target IN ITEMS topbot_input topbot_movement topbot_reflex topbot_lifecycle topbot_calibration)
         add_custom_command(TARGET topbot_live POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_FILE:${module_target}>
@@ -96,7 +105,7 @@ if(WIN32)
         target_compile_options(topbot_gui PRIVATE /W4 /permissive- /EHsc /utf-8)
         target_compile_definitions(topbot_gui PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
-    add_dependencies(topbot_gui topbot_input topbot_movement topbot_reflex topbot_lifecycle)
+    add_dependencies(topbot_gui topbot_input topbot_movement topbot_reflex topbot_lifecycle topbot_calibration)
 endif()
 
 

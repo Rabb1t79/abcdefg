@@ -174,6 +174,71 @@ TOPBOT_MODULE_API uint32_t topbot_lifecycle_state(TopbotLifecycle* lifecycle);
 TOPBOT_MODULE_API int32_t topbot_lifecycle_snapshot(TopbotLifecycle* lifecycle,
                                                      TopbotLifecycleSnapshot* snapshot_out);
 
+
+/* Calibration.dll: independent pixel-to-board verification.
+ * check() returns 1=verified, 0=recognized but mismatched, 2=not yet
+ * localizable (caller may wait for another frame), -1=API/input error.
+ */
+typedef struct TopbotCalibration TopbotCalibration;
+
+typedef struct TopbotCalibrationFrame {
+    uint32_t struct_size;
+    const uint8_t* pixels;
+    uint64_t pixel_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t channels;
+    uint32_t bgra32;
+    uint64_t sequence;
+} TopbotCalibrationFrame;
+
+typedef struct TopbotCalibrationRequest {
+    uint32_t struct_size;
+    uint32_t expected_piece;
+    uint32_t expected_action;
+    uint32_t expected_state_valid;
+    int32_t expected_x;
+    int32_t expected_y;
+    int32_t expected_rotation;
+    uint32_t resolve_lock;
+    uint32_t fallback_valid;
+    uint32_t fallback_piece;
+    int32_t fallback_x;
+    int32_t fallback_y;
+    int32_t fallback_rotation;
+    uint32_t fallback_last_action_rotation;
+    uint16_t settled_rows[22];
+    uint16_t fallback_settled_rows[22];
+} TopbotCalibrationRequest;
+
+typedef struct TopbotCalibrationResult {
+    uint32_t struct_size;
+    uint32_t status;
+    uint32_t lock_found;
+    uint32_t active_valid;
+    uint32_t fallback_match;
+    uint32_t board_match;
+    uint32_t active_piece;
+    uint32_t active_last_action_rotation;
+    int32_t active_x;
+    int32_t active_y;
+    int32_t active_rotation;
+    int32_t missing_cells;
+    int32_t added_cells;
+    uint64_t frame_sequence;
+    uint16_t observed_rows[22];
+    uint16_t actual_settled_rows[22];
+} TopbotCalibrationResult;
+
+TOPBOT_MODULE_API uint32_t topbot_calibration_abi_version(void);
+TOPBOT_MODULE_API TopbotCalibration* topbot_calibration_create(void);
+TOPBOT_MODULE_API void topbot_calibration_destroy(TopbotCalibration* calibration);
+TOPBOT_MODULE_API int32_t topbot_calibration_check(
+    TopbotCalibration* calibration,
+    const TopbotCalibrationFrame* frame,
+    const TopbotCalibrationRequest* request,
+    TopbotCalibrationResult* result_out);
+
 #ifdef __cplusplus
 }
 #endif
