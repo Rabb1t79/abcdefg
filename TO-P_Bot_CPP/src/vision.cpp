@@ -298,7 +298,12 @@ std::optional<PieceState> BoardRecognizer::detect_active_piece(
                 colored_cells.push_back(Point{x, y});
         }
     }
-    if (colored_cells.size() < 2 || colored_cells.size() > 12)
+    // With a known settled board, this is normally only the newly active
+    // piece. During pause/resume reconstruction the settled board may be
+    // unknown, so same-colour cells from earlier locks can also be present.
+    // Candidate scoring below penalizes those extra cells and prefers the
+    // current piece nearest its spawn/hint position.
+    if (colored_cells.size() < 2)
         return std::nullopt;
 
     const auto has_cell = [&colored_cells](Point p) {

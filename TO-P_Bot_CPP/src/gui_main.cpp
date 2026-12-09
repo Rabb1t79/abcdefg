@@ -29,6 +29,7 @@ constexpr int kIdToggle = 1005;
 constexpr int kIdExit = 1006;
 constexpr int kIdStatus = 1007;
 constexpr int kIdLog = 1008;
+constexpr int kIdStop = 1009;
 constexpr int kTimerRefresh = 1;
 
 constexpr int kHotkeyToggle = 1;
@@ -43,6 +44,7 @@ struct AppState {
     HWND depthCombo{};
     HWND modeCombo{};
     HWND toggleButton{};
+    HWND stopButton{};
     HWND exitButton{};
     HWND statusLabel{};
     HWND logEdit{};
@@ -118,11 +120,18 @@ void refresh_ui(AppState* state) {
     case topbot::LiveStatus::Recovering: label = L"状态：保护性停止，需要重开新局"; button = L"已保护停止"; break;
     case topbot::LiveStatus::Stopped: label = L"状态：已退出"; button = L"重新启动"; break;
     case topbot::LiveStatus::Failed: label = L"状态：启动失败"; button = L"重新启动"; break;
+    case topbot::LiveStatus::Scanning: label = L"状态：正在重新识别当前棋盘"; button = L"扫描中…"; break;
+    case topbot::LiveStatus::Stopping: label = L"状态：正在终止运行并释放按键"; button = L"终止中…"; break;
     }
     SetWindowTextW(state->statusLabel, label);
     SetWindowTextW(state->toggleButton, button);
     EnableWindow(state->toggleButton,
-        !state->closing && (terminal || status != topbot::LiveStatus::Recovering));
+        !state->closing && status != topbot::LiveStatus::Recovering &&
+        status != topbot::LiveStatus::Scanning && status != topbot::LiveStatus::Stopping &&
+        status != topbot::LiveStatus::PausePending);
+    EnableWindow(state->stopButton,
+        !state->closing && state->worker.joinable() && !terminal &&
+        status != topbot::LiveStatus::Stopping);
 
     // Runtime settings are captured when the worker launches. Keep them editable
     // before launch and after exit; mid-session edits would not affect the live config.
@@ -186,14 +195,24 @@ void start_or_toggle(AppState* state) {
     }
 }
 
+void request_stop_runtime(AppState* state) {
+    if (state->closing) return;
+    join_finished_worker(state);
+    if (!state->worker.joinable()) {
+        append_log(state, "[GUI] 当前没有正在运行的 runtime。控制面板保持打开。");
+        return;
+    }
+    state->control->command.store(static_cast<int>(topbot::LiveCommand::StopRuntime));
+    state->control->status.store(topbot::LiveStatus::Stopping);
+    SetWindowTextW(state->statusLabel, L"状态：正在终止运行并释放按键");
+}
+
 void request_exit(AppState* state) {
     if (state->closing) return;
     state->closing = true;
     if (state->worker.joinable()) {
-        state->control->command.store(static_cast<int>(topbot::LiveCommand::Exit));
-        state->control->status.store(topbot::LiveStatus::Stopped);
-        SetWindowTextW(state->statusLabel, L"状态：正在退出并释放按键");
-        WaitForSingleObject(reinterpret_cast<HANDLE>(state->worker.native_handle()), 0);
+        state->control->command.store(static_cast<int>(topbot::LiveCommand::StopRuntime));
+        SetWindowTextW(state->statusLabel, L"状态：正在关闭控制面板并释放按键");
         state->worker.join();
     }
     DestroyWindow(state->window);
@@ -243,13 +262,15 @@ void create_ui(AppState* state) {
 
     state->toggleButton = make_control(state->window, instance, L"BUTTON", L"开始 / 继续",
         BS_PUSHBUTTON | WS_TABSTOP, 18, 58, 130, 34, kIdToggle);
-    state->exitButton = make_control(state->window, instance, L"BUTTON", L"退出",
-        BS_PUSHBUTTON | WS_TABSTOP, 158, 58, 82, 34, kIdExit);
+    state->stopButton = make_control(state->window, instance, L"BUTTON", L"终止运行",
+        BS_PUSHBUTTON | WS_TABSTOP, 158, 58, 110, 34, kIdStop);
+    state->exitButton = make_control(state->window, instance, L"BUTTON", L"关闭窗口",
+        BS_PUSHBUTTON | WS_TABSTOP, 278, 58, 100, 34, kIdExit);
     state->statusLabel = make_control(state->window, instance, L"STATIC", L"状态：待启动",
-        SS_LEFT, 260, 64, 650, 24, kIdStatus);
+        SS_LEFT, 395, 64, 530, 24, kIdStatus);
 
     make_control(state->window, instance, L"STATIC",
-        L"快捷键：F9 开始/安全暂停　F8 视觉诊断　Ctrl+F8 紧急停止　F10 退出",
+        L"快捷键：F9 开始/安全暂停　F8 视觉诊断　Ctrl+F8 紧急停止　F10 终止运行（保留窗口）",
         SS_LEFT, 18, 105, 900, 24, 0);
     make_control(state->window, instance, L"STATIC", L"运行控制台（单独日志框）",
         SS_LEFT, 18, 140, 500, 22, 0);
@@ -285,6 +306,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case kIdToggle:
             start_or_toggle(state);
             return 0;
+        case kIdStop:
+            request_stop_runtime(state);
+            return 0;
         case kIdExit:
             request_exit(state);
             return 0;
@@ -294,7 +318,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (wparam == kHotkeyToggle) start_or_toggle(state);
         else if (wparam == kHotkeySnapshot)
             state->control->command.store(static_cast<int>(topbot::LiveCommand::VisionDump));
-        else if (wparam == kHotkeyExit) request_exit(state);
+        else if (wparam == kHotkeyExit) request_stop_runtime(state);
         else if (wparam == kHotkeyEmergency)
             state->control->command.store(static_cast<int>(topbot::LiveCommand::EmergencyStop));
         return 0;

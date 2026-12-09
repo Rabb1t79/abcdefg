@@ -444,6 +444,236 @@ int run_live_bot(const LiveConfig& config) {
         launch_preplan();
     };
 
+    // A paused controller cannot assume that the game itself was paused.
+    // Rebuild the settled board and active-piece state from fresh frames before
+    // allowing any new input. The preview queue detects pieces advanced while idle.
+    auto rescan_paused_state = [&]() -> bool {
+        if (!manager || !manager->state().current_piece) {
+            std::cout << "[Rescan] no retained game state; start a fresh game first.\n";
+            return false;
+        }
+
+        const GameState previous = manager->state();
+        const auto& old_queue = previous.next_queue;
+        std::optional<Board> stable_settled;
+        std::optional<Piece> stable_piece;
+        std::optional<PieceState> stable_active;
+        std::vector<Piece> stable_queue;
+        std::size_t stable_advance = 0;
+        bool stable_new_game = false;
+        int stable_frames = 0;
+
+        for (int attempt = 0; attempt < 14 && stable_frames < 3; ++attempt) {
+            Frame frame;
+            if (!bootstrap_capture.capture(frame, &error)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(18));
+                continue;
+            }
+
+            const Board observed = recognizer.read_board(frame);
+            const auto visible_queue = recognizer.read_queue(frame);
+            if (visible_queue.empty()) {
+                stable_frames = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(18));
+                continue;
+            }
+
+            std::optional<Piece> current_piece;
+            Board known_settled{};
+            std::size_t queue_advance = 0;
+            bool new_game = false;
+
+            // Find the longest leading overlap between the live preview and
+            // the queue retained at the last verified piece boundary.
+            std::size_t best_matches = 0;
+            std::size_t best_offset = 0;
+            bool ambiguous = false;
+            for (std::size_t offset = 0; offset < old_queue.size(); ++offset) {
+                std::size_t matches = 0;
+                while (matches < visible_queue.size() &&
+                       offset + matches < old_queue.size() &&
+                       visible_queue[matches] == old_queue[offset + matches]) {
+                    ++matches;
+                }
+                if (matches > best_matches) {
+                    best_matches = matches;
+                    best_offset = offset;
+                    ambiguous = false;
+                } else if (matches >= 2 && matches == best_matches) {
+                    ambiguous = true;
+                }
+            }
+
+            if (best_matches >= 2 && !ambiguous) {
+                queue_advance = best_offset;
+                current_piece = best_offset == 0
+                    ? previous.current_piece
+                    : std::optional<Piece>(old_queue[best_offset - 1]);
+                known_settled = best_offset == 0 ? previous.board : Board{};
+            } else if (observed.occupied_count() <= 4) {
+                // The old queue no longer overlaps and only the falling piece
+                // is visible: treat this as a newly started empty-field game.
+                current_piece = recognizer.identify_initial_piece_by_color(frame, observed);
+                if (!current_piece) {
+                    stable_frames = 0;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(18));
+                    continue;
+                }
+                known_settled = Board{};
+                new_game = true;
+            } else {
+                stable_frames = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(18));
+                continue;
+            }
+
+            if (!current_piece) {
+                stable_frames = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(18));
+                continue;
+            }
+
+            std::optional<PieceState> hint;
+            if (queue_advance == 0 && !new_game &&
+                active_piece_state && active_piece_state->piece == *current_piece)
+                hint = active_piece_state;
+
+            const auto active = recognizer.detect_active_piece(
+                frame, observed, known_settled, *current_piece, hint);
+            if (!active) {
+                stable_frames = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(18));
+                continue;
+            }
+
+            Board actual_settled = observed;
+            bool shape_visible = false;
+            for (const auto local : shape(active->piece, active->rotation)) {
+                const int x = active->x + local.x;
+                const int y = active->y + local.y;
+                if (x < 0 || x >= kBoardWidth || y < kHiddenRows || y >= kBoardHeight)
+                    continue;
+                if (observed.occupied(x, y)) {
+                    actual_settled.rows[static_cast<std::size_t>(y)] &=
+                        static_cast<std::uint16_t>(~(1u << x));
+                    shape_visible = true;
+                }
+            }
+            if (!shape_visible) {
+                stable_frames = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(18));
+                continue;
+            }
+
+            const bool same_candidate =
+                stable_settled && *stable_settled == actual_settled &&
+                stable_piece && *stable_piece == *current_piece &&
+                stable_queue == visible_queue &&
+                stable_advance == queue_advance &&
+                stable_new_game == new_game;
+            if (same_candidate) {
+                ++stable_frames;
+            } else {
+                stable_settled = actual_settled;
+                stable_piece = *current_piece;
+                stable_queue = visible_queue;
+                stable_advance = queue_advance;
+                stable_new_game = new_game;
+                stable_frames = 1;
+            }
+            stable_active = *active;
+            std::this_thread::sleep_for(std::chrono::milliseconds(18));
+        }
+
+        if (stable_frames < 3 || !stable_settled || !stable_piece || !stable_active) {
+            std::cout << "[Rescan] could not obtain 3 consistent board observations; "
+                      << "controller remains paused and no input was sent.\n";
+            return false;
+        }
+
+        GameState rebuilt = previous;
+        rebuilt.board = *stable_settled;
+        rebuilt.current_piece = *stable_piece;
+        rebuilt.next_queue = stable_queue;
+        if (stable_new_game || stable_advance > 0) {
+            rebuilt.back_to_back = false;
+            rebuilt.combo = -1;
+            lines_total = 0;
+            predicted_game_points = 0;
+            if (stable_new_game) {
+                rebuilt.hold.reset();
+                pieces_played = 0;
+            } else {
+                pieces_played += stable_advance;
+            }
+        }
+        rebuilt.version = previous.version + 1;
+        manager.emplace(std::move(rebuilt));
+
+        active_piece_state = *stable_active;
+        active_piece_state->last_action_rotation = false;
+        active_plan.reset();
+        expected_after_lock.reset();
+        pending_action.reset();
+        pending_before_state.reset();
+        route_after_observation.reset();
+        input_inflight = false;
+        verification_pending = false;
+        route_waiting = false;
+        route_ready = false;
+        pause_at_piece_boundary = false;
+        hold_used_for_piece = false;
+        force_no_hold_for_current = false;
+        if (current_plan_job_id) planner_lane.discard(current_plan_job_id);
+        current_plan_job_id = 0;
+        discard_preplan();
+        active_vision_request_id = 0;
+        last_vision_sequence = vision_lane.latest_sequence();
+
+        if (!correction_pending)
+            enter_correction("pause/resume full-board rescan");
+        synchronize_after_correction();
+
+        diagnostics.event("pause_resume_board_rescanned", manager->state(),
+            "fresh board, current piece and preview queue accepted after three stable observations");
+        calibration_trace.write("[Rescan] accepted current=" +
+            std::string(1, to_char(*stable_piece)) +
+            " next=" + queue_text(stable_queue) +
+            " board_cells=" + std::to_string(stable_settled->occupied_count()) +
+            " queue_advance=" + std::to_string(stable_advance) +
+            (stable_new_game ? " new_game=1" : " new_game=0"));
+        std::cout << "[Rescan] accepted current=" << to_char(*stable_piece)
+                  << " next=" << queue_text(stable_queue)
+                  << " board_cells=" << stable_settled->occupied_count()
+                  << " queue_advance=" << stable_advance
+                  << (stable_new_game ? " new_game=1" : " new_game=0")
+                  << "; planner state rebuilt.\n";
+        return true;
+    };
+
+    auto resume_runtime = [&]() -> bool {
+        if (!bootstrap_capture.bring_to_front(&error)) {
+            std::cout << "Cannot start: " << error << "\n";
+            return false;
+        }
+        if (initialized) {
+            publish_status(LiveStatus::Scanning);
+            if (!rescan_paused_state()) {
+                publish_status(LiveStatus::Paused);
+                return false;
+            }
+        }
+        if (!modules.lifecycle_signal(LifecycleSignal::Start, &error)) {
+            std::cout << "Lifecycle start rejected: " << error << "\n";
+            publish_status(LiveStatus::Paused);
+            return false;
+        }
+        running = true;
+        publish_status(LiveStatus::Running);
+        std::cout << ">> RUN\n";
+        return true;
+    };
+
     auto signal_recovery = [&](const std::string& reason) {
         modules.release_all();
         running = false;
@@ -654,8 +884,8 @@ int run_live_bot(const LiveConfig& config) {
         if (config.control) {
             const auto command = static_cast<LiveCommand>(
                 config.control->command.exchange(static_cast<int>(LiveCommand::None)));
-            if (command == LiveCommand::Exit) {
-                std::cout << "Exit requested from control panel.\n";
+            if (command == LiveCommand::StopRuntime) {
+                std::cout << "Runtime stop requested from control panel; GUI process remains alive.\n";
                 shutdown_runtime();
                 return 0;
             } else if (command == LiveCommand::VisionDump) {
@@ -682,16 +912,8 @@ int run_live_bot(const LiveConfig& config) {
                     }
                 } else if (recovery_latched) {
                     std::cout << "Recovery is latched. Exit and start a fresh game before restarting.\n";
-                } else if (!bootstrap_capture.bring_to_front(&error)) {
-                    std::cout << "Cannot start: " << error << "\n";
                 } else {
-                    if (!modules.lifecycle_signal(LifecycleSignal::Start, &error)) {
-                        std::cout << "Lifecycle start rejected: " << error << "\n";
-                        continue;
-                    }
-                    running = true;
-                    publish_status(LiveStatus::Running);
-                    std::cout << ">> RUN\n";
+                    (void)resume_runtime();
                 }
             }
         }
@@ -723,16 +945,8 @@ int run_live_bot(const LiveConfig& config) {
                 }
             } else if (recovery_latched) {
                 std::cout << "Recovery is latched. Exit with F10 and start a fresh game before restarting.\n";
-            } else if (!bootstrap_capture.bring_to_front(&error)) {
-                std::cout << "Cannot start: " << error << "\n";
             } else {
-                if (!modules.lifecycle_signal(LifecycleSignal::Start, &error)) {
-                    std::cout << "Lifecycle start rejected: " << error << "\n";
-                    continue;
-                }
-                running = true;
-                publish_status(LiveStatus::Running);
-                std::cout << ">> RUN\n";
+                (void)resume_runtime();
             }
         }
 

@@ -12,7 +12,7 @@ namespace topbot {
 enum class LiveCommand : int {
     None = 0,
     Toggle = 1,
-    Exit = 2,
+    StopRuntime = 2,
     VisionDump = 3,
     EmergencyStop = 4
 };
@@ -24,7 +24,9 @@ enum class LiveStatus : int {
     PausePending = 3,
     Recovering = 4,
     Stopped = 5,
-    Failed = 6
+    Failed = 6,
+    Scanning = 7,
+    Stopping = 8
 };
 
 // Thread-safe bridge between the GUI and the existing runtime host.
