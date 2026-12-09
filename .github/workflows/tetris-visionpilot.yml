@@ -1,0 +1,53 @@
+name: Tetris Vision Pilot standalone Windows build
+
+on:
+  push:
+    paths:
+      - 'tools/TetrisVisionPilot/**'
+      - '.github/workflows/tetris-visionpilot.yml'
+  pull_request:
+    paths:
+      - 'tools/TetrisVisionPilot/**'
+      - '.github/workflows/tetris-visionpilot.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build GUI application
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fo:dist\ /Fe:dist\TetrisVisionPilot.exe tools\TetrisVisionPilot\main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and run native logic smoke test
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fo:dist\smoke_ /Fe:dist\TetrisVisionPilot_smoke.exe tools\TetrisVisionPilot\tests\smoke.cpp /link user32.lib gdi32.lib comctl32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & dist\TetrisVisionPilot_smoke.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows x64 binary
+        shell: pwsh
+        run: |
+          Copy-Item tools\TetrisVisionPilot\README.md dist\README.txt
+          Compress-Archive -Path dist\TetrisVisionPilot.exe,dist\README.txt -DestinationPath TetrisVisionPilot_Windows_x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TetrisVisionPilot_Windows_x64
+          path: TetrisVisionPilot_Windows_x64.zip
+          if-no-files-found: error
