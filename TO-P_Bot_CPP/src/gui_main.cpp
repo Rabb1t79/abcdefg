@@ -53,7 +53,17 @@ struct AppState {
     std::thread worker;
     bool closing{false};
     bool config_locked{false};
+    UINT fallback_hotkey_mask{};
+    HHOOK keyboard_hook{};
+    std::array<bool, 256> hook_key_down{};
 };
+
+AppState* g_keyboard_hook_state = nullptr;
+constexpr UINT kMessageFallbackHotkey = WM_APP + 0x31;
+constexpr UINT kFallbackToggle = 1u << 0;
+constexpr UINT kFallbackSnapshot = 1u << 1;
+constexpr UINT kFallbackExit = 1u << 2;
+constexpr UINT kFallbackEmergency = 1u << 3;
 
 std::wstring utf8_to_wide(const std::string& input) {
     if (input.empty()) return {};
@@ -284,6 +294,72 @@ void create_ui(AppState* state) {
     append_log(state, "[GUI] 校准时限从输入完成后开始；无法确认时保护性停止，不盲目继续。");
 }
 
+void dispatch_hotkey(AppState* state, WPARAM hotkey_id) {
+    if (!state || state->closing) return;
+    if (hotkey_id == kHotkeyToggle) {
+        start_or_toggle(state);
+    } else if (hotkey_id == kHotkeySnapshot) {
+        state->control->command.store(static_cast<int>(topbot::LiveCommand::VisionDump));
+        append_log(state, "[Hotkey] F8：已请求视觉诊断。");
+    } else if (hotkey_id == kHotkeyExit) {
+        append_log(state, "[Hotkey] F10：已请求终止运行。");
+        request_stop_runtime(state);
+    } else if (hotkey_id == kHotkeyEmergency) {
+        append_log(state, "[Hotkey] Ctrl+F8：已请求紧急停止。");
+        state->control->command.store(static_cast<int>(topbot::LiveCommand::EmergencyStop));
+    }
+}
+
+LRESULT CALLBACK low_level_keyboard_proc(int code, WPARAM message, LPARAM data) {
+    if (code == HC_ACTION && g_keyboard_hook_state &&
+        g_keyboard_hook_state->window) {
+        auto* state = g_keyboard_hook_state;
+        const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+        const UINT vk = key->vkCode;
+        const bool is_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        const bool is_up = message == WM_KEYUP || message == WM_SYSKEYUP;
+        if (vk < state->hook_key_down.size() && (is_down || is_up)) {
+            const bool was_down = state->hook_key_down[vk];
+            state->hook_key_down[vk] = is_down;
+            if (is_down && !was_down) {
+                const auto& keys = state->hook_key_down;
+                const bool ctrl = keys[VK_CONTROL] || keys[VK_LCONTROL] || keys[VK_RCONTROL];
+                const bool shift = keys[VK_SHIFT] || keys[VK_LSHIFT] || keys[VK_RSHIFT];
+                const bool alt = keys[VK_MENU] || keys[VK_LMENU] || keys[VK_RMENU];
+                const bool win = keys[VK_LWIN] || keys[VK_RWIN];
+                WPARAM fallback_id = 0;
+                if (!shift && !alt && !win && vk == VK_F8) {
+                    if (ctrl && (state->fallback_hotkey_mask & kFallbackEmergency))
+                        fallback_id = kHotkeyEmergency;
+                    else if (!ctrl && (state->fallback_hotkey_mask & kFallbackSnapshot))
+                        fallback_id = kHotkeySnapshot;
+                } else if (!ctrl && !shift && !alt && !win && vk == VK_F9 &&
+                           (state->fallback_hotkey_mask & kFallbackToggle)) {
+                    fallback_id = kHotkeyToggle;
+                } else if (!ctrl && !shift && !alt && !win && vk == VK_F10 &&
+                           (state->fallback_hotkey_mask & kFallbackExit)) {
+                    fallback_id = kHotkeyExit;
+                }
+                if (fallback_id != 0)
+                    PostMessageW(state->window, kMessageFallbackHotkey, fallback_id, 0);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, message, data);
+}
+
+void register_hotkey_or_fallback(AppState* state, int id, UINT modifiers,
+                                 UINT key, UINT fallback_bit, const char* label) {
+    if (RegisterHotKey(state->window, id, modifiers, key)) {
+        append_log(state, std::string("[Hotkey] 已注册：") + label);
+        return;
+    }
+    const DWORD error = GetLastError();
+    state->fallback_hotkey_mask |= fallback_bit;
+    append_log(state, std::string("[Hotkey] 注册失败：") + label +
+        "，Win32 错误码=" + std::to_string(error) + "；将尝试键盘钩子兜底。");
+}
+
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     auto* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -297,10 +373,29 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     switch (message) {
     case WM_CREATE:
         create_ui(state);
-        RegisterHotKey(window, kHotkeyToggle, MOD_NOREPEAT, VK_F9);
-        RegisterHotKey(window, kHotkeySnapshot, MOD_NOREPEAT, VK_F8);
-        RegisterHotKey(window, kHotkeyExit, MOD_NOREPEAT, VK_F10);
-        RegisterHotKey(window, kHotkeyEmergency, MOD_CONTROL | MOD_NOREPEAT, VK_F8);
+        register_hotkey_or_fallback(state, kHotkeyToggle, MOD_NOREPEAT, VK_F9,
+                                    kFallbackToggle, "F9");
+        register_hotkey_or_fallback(state, kHotkeySnapshot, MOD_NOREPEAT, VK_F8,
+                                    kFallbackSnapshot, "F8");
+        register_hotkey_or_fallback(state, kHotkeyExit, MOD_NOREPEAT, VK_F10,
+                                    kFallbackExit, "F10");
+        register_hotkey_or_fallback(state, kHotkeyEmergency,
+                                    MOD_CONTROL | MOD_NOREPEAT, VK_F8,
+                                    kFallbackEmergency, "Ctrl+F8");
+        if (state->fallback_hotkey_mask != 0) {
+            g_keyboard_hook_state = state;
+            state->keyboard_hook = SetWindowsHookExW(
+                WH_KEYBOARD_LL, low_level_keyboard_proc,
+                GetModuleHandleW(nullptr), 0);
+            if (state->keyboard_hook) {
+                append_log(state, "[Hotkey] 全局键盘钩子兜底已启用（仅处理注册失败的组合）。");
+            } else {
+                const DWORD error = GetLastError();
+                g_keyboard_hook_state = nullptr;
+                append_log(state, "[Hotkey] 键盘钩子安装失败，Win32 错误码=" +
+                    std::to_string(error) + "；请关闭占用快捷键的旧程序后重试。");
+            }
+        }
         SetTimer(window, kTimerRefresh, 100, nullptr);
         return 0;
     case WM_COMMAND:
@@ -317,12 +412,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         break;
     case WM_HOTKEY:
-        if (wparam == kHotkeyToggle) start_or_toggle(state);
-        else if (wparam == kHotkeySnapshot)
-            state->control->command.store(static_cast<int>(topbot::LiveCommand::VisionDump));
-        else if (wparam == kHotkeyExit) request_stop_runtime(state);
-        else if (wparam == kHotkeyEmergency)
-            state->control->command.store(static_cast<int>(topbot::LiveCommand::EmergencyStop));
+    case kMessageFallbackHotkey:
+        dispatch_hotkey(state, wparam);
         return 0;
     case WM_TIMER:
         if (wparam == kTimerRefresh) refresh_ui(state);
@@ -336,6 +427,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         UnregisterHotKey(window, kHotkeySnapshot);
         UnregisterHotKey(window, kHotkeyExit);
         UnregisterHotKey(window, kHotkeyEmergency);
+        if (state->keyboard_hook) {
+            UnhookWindowsHookEx(state->keyboard_hook);
+            state->keyboard_hook = nullptr;
+        }
+        if (g_keyboard_hook_state == state) g_keyboard_hook_state = nullptr;
         PostQuitMessage(0);
         return 0;
     }
