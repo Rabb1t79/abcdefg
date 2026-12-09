@@ -5,13 +5,13 @@ This is a Windows C++17 TO-P bot focused first on reliable basic play: move, rot
 The live executable loads four independent native DLLs from the same directory:
 
 - **TopBot.Input.dll** — keyboard input ownership. One worker serializes key-down, hold, key-up, cancellation and completion events.
-- **TopBot.Movement.dll** — movement skills. It converts a validated placement route into one timed input batch. The default GUI mode sends the route continuously and verifies the board at the lock boundary; stepwise calibration remains available.
+- **TopBot.Movement.dll** — movement skills. It compiles validated movement actions into timed input pulses. The default GUI groups up to four consecutive same-direction horizontal cells into a bounded batch, then verifies the observed endpoint; rotations, HOLD and hard-drop remain individually verified.
 - **TopBot.Reflex.dll** — brainstem. It validates command IDs, pulse ordering, key-down/key-up pairing and execution deadlines.
 - **TopBot.Lifecycle.dll** — heart. It owns the session lifecycle state and watchdog heartbeat, and latches recovery if the Host stops making progress.
 
 ## Windows GUI
 
-Run `topbot_gui.exe` from the extracted package. The panel includes the game-window title keyword, movement speed, search depth, execution mode, start/pause, exit and a separate scrollable runtime-log pane. The default is continuous batch movement at 150% input timing with depth 2 and beam width 8. Pausing waits for the current piece to lock and the next board state to be visually confirmed. Use stepwise calibration mode when investigating individual key pulses.
+Run `topbot_gui.exe` from the extracted package. The panel includes the game-window title keyword, movement speed, search depth, execution mode, start/pause, exit and a separate scrollable runtime-log pane. The default is bounded continuous movement at 150% input timing with depth 2 and beam width 8. Pausing waits for the current piece to lock and the next board state to be visually confirmed.
 
 topbot_gui.exe is the recommended Windows launcher and presents the controls and live console output in one window. topbot_live.exe remains available as the console/debug launcher. Both use the same lifecycle composition root and the same native modules. Cross-DLL communication uses a versioned C ABI with fixed-width POD records; C++ containers, strings and exceptions never cross the boundary.
 
@@ -24,7 +24,7 @@ The Host runs separate asynchronous lanes rather than a single action/verify/rep
 - **Planner lane:** two workers calculate the current placement and pre-plan the following piece. The next-piece plan starts while the current piece is still being moved and checked.
 - **Logger lane:** writes board snapshots and timing records away from the control path.
 
-The Host starts from a fresh empty single-player field. In the default continuous mode, the Host first localizes the active piece and validates a complete route, then Input.dll sends the route as one asynchronous batch. Vision keeps capturing while that batch runs; after the next piece appears, the Host reconciles the actual settled board before using the next plan. The optional stepwise calibration mode retains one-action-at-a-time visual verification. HOLD is limited to one attempt per piece cycle and is visually verified separately.
+The Host starts from a fresh empty single-player field. It localizes the active piece and validates a route, then groups at most four consecutive same-direction horizontal cells into one asynchronous input batch. Each batch is followed by a fresh visual endpoint check and route recomputation from the observed position. Rotations, soft-down, HOLD and hard-drop are sent as isolated operations; the next plan is prepared in parallel. This is deliberately a bounded pipeline rather than a blind full-route batch. HOLD is limited to one attempt per piece cycle, uses a conservative score margin, and is visually verified separately.
 
 ### Coordinated correction and time
 
@@ -32,7 +32,7 @@ All planner jobs carry a coordinator **epoch**. Under normal operation, input, v
 
 1. The planner's logical clock is frozen and in-flight results from the old epoch are invalidated.
 2. The Vision lane keeps capturing so the controller can obtain a fresh position.
-3. In continuous mode, the current route batch is allowed to reach its lock boundary; stale plans are not reused after an unexpected result.
+3. The current bounded input chunk is allowed to finish; the Vision lane localizes the actual position and recomputes the remaining route. Stale plans are not reused after an unexpected result.
 4. The actual settled board is adopted, old-epoch planner results are discarded, and the next plan is started from the reconciled state.
 
 This prevents a delayed lane from making the other lanes start their timers late or applying results computed before the correction. A 10ms budget is measured for each accepted visual compute sample: capture, board recognition, active-piece localization and route search. Over-budget samples are rejected and retried. Waiting for the game's next displayed frame is separate from that compute budget; Windows desktop presentation is not hard real-time.
@@ -41,7 +41,7 @@ The Vision lane also reads Next at a low rate because this project has no verifi
 
 ## Important truth about confirmation and score
 
-Input.dll completion proves only that the OS key event was sent and released. It is not treated as proof of movement or lock. The Vision lane recognizes the next active piece after hard drop, removes its cells from the same observed frame, and adopts the remaining settled board. When that board differs from the predicted transition, the actual observed board wins and the pre-plan is invalidated.
+Input.dll completion proves only that the OS key events were sent and released. It is not treated as proof that movement succeeded. The Vision lane verifies each bounded horizontal chunk and recalculates from the observed position. At lock, it removes the next piece from the captured frame, normalizes complete rows during line-clear transitions, and adopts the settled board. A remaining stable mismatch is reconciled from the actual board rather than blindly retaining the prediction.
 
 This is a screen-based observer, not a game-native state API. Color sampling, display timing and the 10ms acceptance budget still require real-machine validation; keep the first tests supervised.
 
