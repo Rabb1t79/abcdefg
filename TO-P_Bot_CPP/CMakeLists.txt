@@ -22,6 +22,7 @@ add_library(topbot_core
     src/pipeline.cpp
     src/diagnostics.cpp
     src/module_runtime.cpp
+    src/async_lanes.cpp
     src/vision.cpp
     src/live_runtime.cpp
     platform/win32/win32_input.cpp

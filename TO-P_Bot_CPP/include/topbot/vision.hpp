@@ -16,8 +16,11 @@ struct Rgb {
 struct Frame {
     int width{};
     int height{};
-    // Packed RGB888, top-to-bottom, three bytes per pixel.
+    // RGB888 by default. Win32 capture uses BGRA8888 (channels=4, bgra32=true)
+    // so the capture lane can bulk-copy DIB memory without per-pixel conversion.
     std::vector<std::uint8_t> pixels;
+    std::uint8_t channels{3};
+    bool bgra32{false};
     std::uint64_t sequence{};
     std::uint64_t captured_at_ms{};
 

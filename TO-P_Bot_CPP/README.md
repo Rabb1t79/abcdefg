@@ -11,26 +11,35 @@ The live executable loads four independent native DLLs from the same directory:
 
 topbot_live.exe is the lifecycle composition root. It owns the authoritative game model, the current planner, the module instances and the handoff between pieces. Cross-DLL communication uses a versioned C ABI with fixed-width POD records; C++ containers, strings and exceptions never cross the boundary.
 
-## Runtime behavior
+## Runtime behavior — concurrent lanes
 
-1. The initial game bootstrap reads the first active-piece color and the Next preview from the visible game window. Start from a fresh single-player game with an empty field and empty HOLD.
-2. The Next preview is refreshed by a low-frequency background scanner. It only extends a trusted queue prefix; it never changes the active piece, the board or the result of a placement.
-3. The planner calculates and rule-validates a target route. Movement compiles it into key pulses.
-4. Input executes exactly one primitive (one left/right/rotation/HOLD/hard-drop pulse). The Host then captures and recognizes the active piece against the known settled board.
-5. The Host replans from the observed x/y/rotation after every primitive. A missed or repeated horizontal move is corrected from the new observed location instead of continuing the stale route.
-6. HOLD is latched at most once for the current piece. The Host does not send another HOLD while waiting for the switched piece to be visually recognized.
-7. After hard drop, the Host waits until the next active piece is recognized. It removes those active cells from the observed board and adopts the remaining observed settled field, so a small board mismatch is reconciled rather than propagated.
-8. Lifecycle monitors the Host heartbeat. An input failure, lost foreground, or an unlocalizable active piece prevents another movement from being sent.
+The Host runs separate asynchronous lanes rather than a single action/verify/replan chain:
 
-Every accepted verification sample has a 10ms wall-clock budget covering GDI capture, board recognition, active-piece matching and the control decision. Over-budget samples are logged and discarded; the controller takes another sample without issuing the next action. The board snapshot is written by a background logger so console and disk output do not block the controller. F8 remains a manual diagnostic.
+- **Input lane:** Input.dll owns one worker and serializes physical key pulses. Only one key pulse is sent at a time because the game has one keyboard stream; the other work lanes do not wait behind that key pulse.
+- **Vision lane:** a dedicated worker continuously captures the game, reads the board and Next queue, locates the active piece on demand, and calculates the corrective route. The Host consumes its latest result without blocking the capture worker.
+- **Planner lane:** two workers calculate the current placement and pre-plan the following piece. The next-piece plan starts while the current piece is still being moved and checked.
+- **Logger lane:** writes board snapshots and timing records away from the control path.
 
-The Next scanner still uses GDI capture because the game does not expose a verified native queue interface in this project.
+The Host starts from a fresh empty single-player field. After every physical action, the Vision lane publishes the observed active-piece position and a route calculated from that position. A missed, short or overlong horizontal pulse therefore changes the next command rather than poisoning the remainder of a stale route. HOLD is limited to one attempt per piece cycle and is visually verified.
+
+### Coordinated correction and time
+
+All planner jobs carry a coordinator **epoch**. Under normal operation, input, vision and planning overlap. If an action has no effect, moves the wrong number of cells, rotates to an unexpected orientation, or visual verification becomes abnormal, the coordinator enters **CORRECTING**:
+
+1. The planner's logical clock is frozen and in-flight results from the old epoch are invalidated.
+2. The Vision lane keeps capturing so the controller can obtain a fresh position.
+3. The Input lane is used only for the required corrective primitive; it does not continue a stale command batch.
+4. Once the corrected position is observed and the corrective route is recomputed, the coordinator advances the epoch and resumes the other lanes from that synchronized state.
+
+This prevents a delayed lane from making the other lanes start their timers late or applying results computed before the correction. A 10ms budget is measured for each accepted visual compute sample: capture, board recognition, active-piece localization and route search. Over-budget samples are rejected and retried. Waiting for the game's next displayed frame is separate from that compute budget; Windows desktop presentation is not hard real-time.
+
+The Vision lane also reads Next at a low rate because this project has no verified native queue interface. F8 remains a manual diagnostic.
 
 ## Important truth about confirmation and score
 
-Input.dll completion proves that Windows accepted the requested key-down/key-up events and that the module completed its timing sequence. It does **not** prove that the game processed every key or that a piece visibly locked.
+Input.dll completion proves only that the OS key event was sent and released. It is not treated as proof of movement or lock. The Vision lane recognizes the next active piece after hard drop, removes its cells from the same observed frame, and adopts the remaining settled board. When that board differs from the predicted transition, the actual observed board wins and the pre-plan is invalidated.
 
-For that reason the Host records **predicted_lock_committed**, not **lock_confirmed**. It advances the authoritative internal model from the validated game rules and clearly labels the result as a prediction. There is not yet a verified in-game state API or a trustworthy continuous board auditor. A missed game input can therefore cause model/game divergence; this version is suitable for short, supervised tests, not unattended long games.
+This is a screen-based observer, not a game-native state API. Color sampling, display timing and the 10ms acceptance budget still require real-machine validation; keep the first tests supervised.
 
 The score shown in runtime logs is **predicted_game_points**, calculated by the current transition model from line clears, combo and B2B state. It is **not** a read of the game's HUD score. **planner_score** is a separate internal placement evaluation and is never presented as the game score.
 
@@ -68,7 +77,8 @@ topbot_cli.exe is the offline demo. On Linux/macOS, CMake builds the portable co
 - modules/reflex/reflex.cpp — command/event sequencing and deadline state machine.
 - modules/lifecycle/lifecycle.cpp — session lifecycle and watchdog heartbeat.
 - src/module_runtime.cpp — Host-side DLL loader and C ABI adapter.
-- src/live_runtime.cpp — Host event loop, one-action calibration cycle, visual reconciliation and queue feed.
+- include/topbot/async_lanes.hpp, src/async_lanes.cpp — continuous Vision lane, two-worker Planner lane and epoch-based LaneCoordinator.
+- src/live_runtime.cpp — Host event loop, asynchronous lane orchestration, visual reconciliation and recovery synchronization.
 - src/rules.cpp, src/planner.cpp, src/state_manager.cpp — game model, route validation and authoritative state.
 
 See MODULE_ARCHITECTURE.md for module responsibilities and state transitions.

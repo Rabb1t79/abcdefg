@@ -2,7 +2,10 @@
 
 The target is a small, reliable body and brainstem before a more sophisticated planner. The first runtime boundary is four DLLs plus the Host:
 
-- topbot_live.exe — lifecycle composition root; owns the authoritative model, preview feed, planner scheduling and state commits.
+- topbot_live.exe — lifecycle composition root; owns the authoritative model and the epoch-based lane coordinator.
+- Vision lane — continuous capture, board/active-piece recognition and corrective route calculation.
+- Planner lane — two worker threads for current placement and next-piece preplanning.
+- Logger lane — asynchronous board snapshots and timing records.
 - TopBot.Input.dll — hands; exclusive keyboard injection and key timing.
 - TopBot.Movement.dll — legs; converts a validated logical route into timed motion pulses.
 - TopBot.Reflex.dll — brainstem; validates asynchronous action-event sequences and deadlines.
@@ -54,19 +57,37 @@ The executable is the composition root. It loads all DLLs from its own directory
 
 The Host is the only owner of the authoritative C++ GameState. DLLs receive copied POD requests and return events. No DLL worker writes directly into the Host's board, HOLD or queue.
 
-The live flow is:
+The Host also owns three independent work lanes:
+
+- **Input lane:** Input.dll worker executes one physical key pulse at a time. Keyboard actions stay serialized because there is only one game input stream.
+- **Vision lane:** continuously captures frames, recognizes the settled board and Next queue, locates the expected active piece on a requested fresh frame, and computes the route from the observed coordinates.
+- **Planner lane:** two worker threads calculate the current placement and a predicted next-piece placement concurrently with the active piece's input/vision cycle.
+- **Logger lane:** writes snapshots and timing records asynchronously.
+
+### Epoch coordinator
+
+Every planner job is tagged with the current epoch. Under normal operation the lanes overlap. On a missed/extra movement, unexpected rotation, delayed localization or over-budget sample, the coordinator enters CORRECTING:
+
+1. The planner logical clock is paused; pending and in-flight results from the old epoch are invalidated.
+2. The Vision lane remains live and continues sampling. It is the sensor required to find the actual state.
+3. The Input lane sends only a corrective primitive based on the latest observed state; no stale multi-key batch is resumed.
+4. Once the observed position and corrective route agree, the coordinator increments the epoch and resumes planning from the synchronized state.
+
+A timer that ran during correction cannot make another lane start late or publish an old result into the new state. This is an epoch barrier, not a thread-wide sleep: the Vision lane deliberately remains active while planner clocks are paused.
+
+### Runtime flow
 
 1. Bootstrap the first active piece and initial Next queue from a fresh empty game.
-2. Select a target placement from the model.
-3. Submit exactly one primitive to Movement/Input.
-4. After input completion, capture one fresh frame and locate the active piece by color against the known settled board.
-5. Recompute the route from the observed x/y/rotation. Repeat until the target placement is reachable without further lateral/rotation actions.
-6. Send hard drop as a separate primitive. Wait for the next piece to appear, locate it, remove its cells from the observed board, and adopt the remaining observed settled field.
-7. Only then advance the current-piece/queue/HOLD state and plan the next piece.
+2. Submit the current placement to the Planner lane.
+3. As soon as a placement is selected, submit a preplan for the following piece while the Input and Vision lanes handle the current piece.
+4. Input executes one primitive. Vision independently captures the game, identifies the actual active piece and computes the next route.
+5. The Host consumes that observation and sends the next primitive. A missed or overlong movement is corrected from the observed coordinates.
+6. Hard drop is a separate primitive. Vision detects the next piece and removes its cells from the same observed board; the Host adopts the remaining actual settled field.
+7. A matching next-piece preplan can be used only if the observed board and queue still match its source state. Otherwise it is discarded and recomputed.
 
-HOLD is latched once per active-piece cycle. Its switch is visually verified before any movement is sent. The low-frequency Next scanner remains an independent queue source; it does not control movement.
+HOLD is latched once per active-piece cycle. Its switch is visually verified before movement continues.
 
-Each accepted verification sample is limited to a 10ms wall-clock budget from the start of capture through board recognition, active-piece matching and decision. An over-budget sample is recorded and rejected; no following movement is issued from that sample. The board snapshot is written on a background logger thread to avoid blocking the control path.
+Each accepted Vision sample has a 10ms compute budget covering capture, board recognition, active-piece matching and corrective route search. Over-budget samples are discarded and resampled. Waiting for the display to present a new frame is separate from this compute budget; Windows is not a hard-real-time environment.
 
 ## State and score semantics
 

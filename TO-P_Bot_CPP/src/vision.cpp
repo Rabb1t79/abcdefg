@@ -65,15 +65,18 @@ bool is_piece_cell(const Board& observed, const Board& expected, Point p) {
 } // namespace
 
 bool Frame::valid() const noexcept {
-    if (width <= 0 || height <= 0) return false;
-    const auto expected = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u;
+    if (width <= 0 || height <= 0 || (channels != 3 && channels != 4)) return false;
+    const auto expected = static_cast<std::size_t>(width) *
+                          static_cast<std::size_t>(height) * channels;
     return pixels.size() == expected;
 }
 
 std::optional<Rgb> Frame::pixel(int x, int y) const noexcept {
     if (!valid() || x < 0 || y < 0 || x >= width || y >= height) return std::nullopt;
     const auto index = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width)
-                       + static_cast<std::size_t>(x)) * 3u;
+                       + static_cast<std::size_t>(x)) * channels;
+    if (bgra32 && channels == 4)
+        return Rgb{pixels[index + 2u], pixels[index + 1u], pixels[index]};
     return Rgb{pixels[index], pixels[index + 1u], pixels[index + 2u]};
 }
 
@@ -319,9 +322,10 @@ std::optional<PieceState> BoardRecognizer::detect_active_piece(
                     ++visible;
                     if (has_cell(cell)) ++matched;
                 }
-                if (visible < 2 || matched != visible)
+                if (visible < 2 || matched < 2 || matched + 1 < visible)
                     continue;
 
+                const int missing = visible - matched;
                 const int extra = static_cast<int>(colored_cells.size()) - matched;
                 int distance = 0;
                 if (hint) {
@@ -332,7 +336,7 @@ std::optional<PieceState> BoardRecognizer::detect_active_piece(
                 } else {
                     distance = std::abs(x - kSpawnX) + std::abs(y - kSpawnY);
                 }
-                const int score = matched * 100 - extra * 12 - distance;
+                const int score = matched * 100 - missing * 70 - extra * 12 - distance;
                 if (score > best_score) {
                     best_score = score;
                     const bool last_rotation = hint && hint->last_action_rotation &&

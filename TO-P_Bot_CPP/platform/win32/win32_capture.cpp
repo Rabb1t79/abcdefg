@@ -7,6 +7,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cwctype>
 #include <utility>
 #include <vector>
@@ -178,16 +179,14 @@ bool Win32WindowCapture::capture(Frame& frame, std::string* error) {
         return false;
     }
 
-    const auto* bgra = static_cast<const std::uint8_t*>(bits_);
     frame.width = width;
     frame.height = height;
-    frame.pixels.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u);
-    const std::size_t pixel_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    for (std::size_t i = 0, j = 0; i < pixel_count; ++i, j += 4u) {
-        frame.pixels[i * 3u] = bgra[j + 2u];
-        frame.pixels[i * 3u + 1u] = bgra[j + 1u];
-        frame.pixels[i * 3u + 2u] = bgra[j];
-    }
+    frame.channels = 4;
+    frame.bgra32 = true;
+    const std::size_t byte_count =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
+    frame.pixels.resize(byte_count);
+    std::memcpy(frame.pixels.data(), bits_, byte_count);
     frame.sequence = ++sequence_;
     frame.captured_at_ms = steady_ms();
 

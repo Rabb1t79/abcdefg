@@ -1,6 +1,8 @@
 #include "topbot/rules.hpp"
 #include "topbot/board.hpp"
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <set>
@@ -210,44 +212,105 @@ std::vector<Placement> enumerate_placements(const Board& board, Piece piece, std
     return result;
 }
 
-std::optional<std::vector<Action>> harddrop_route(const Board& board, Piece piece,
-                                                  const PieceState& start, const Placement& target) {
-    if (start.piece!=piece || !fits(board,piece,start.rotation,start.x,start.y)) return std::nullopt;
-    StateKey root{start.rotation,start.x,start.y,start.last_action_rotation ? 1 : 0};
-    std::deque<StateKey> queue{root};
-    std::set<StateKey> seen{root};
-    std::map<StateKey,Parent> parents;
-    parents[root]=Parent{};
+std::optional<std::vector<Action>> harddrop_route(
+    const Board& board, Piece piece, const PieceState& start, const Placement& target) {
+    if (start.piece != piece || !fits(board, piece, start.rotation, start.x, start.y))
+        return std::nullopt;
 
-    while(!queue.empty()) {
-        const auto state=queue.front(); queue.pop_front();
-        const auto [r,x,y,last]=state;
-        int drop_y=y;
-        while(fits(board,piece,r,x,drop_y+1)) ++drop_y;
-        PieceState dropped{piece,r,x,drop_y,last!=0};
-        if (target_equal(dropped,target.state,piece)) return reconstruct(state,parents);
+    // Bounded state space: four rotations, a small kick-safe x-origin range,
+    // board rows and the T-spin last-rotation flag. The hot path performs no
+    // tree/set allocations, making one-step replanning much cheaper and stable.
+    constexpr int kOriginMinX = -3;
+    constexpr int kOriginWidth = kBoardWidth + 6;
+    constexpr std::size_t kStateCount =
+        static_cast<std::size_t>(4 * kOriginWidth * kBoardHeight * 2);
+    struct FastParent {
+        std::uint16_t previous{0};
+        Action action{Action::Left};
+        bool has_parent{false};
+    };
+    const auto encode = [](int rotation, int x, int y, int last) -> std::size_t {
+        return (((static_cast<std::size_t>(rotation) * kOriginWidth +
+                   static_cast<std::size_t>(x - kOriginMinX)) * kBoardHeight +
+                  static_cast<std::size_t>(y)) * 2u) + static_cast<std::size_t>(last);
+    };
+    const auto decode = [](std::size_t key, int& rotation, int& x, int& y, int& last) {
+        last = static_cast<int>(key % 2u); key /= 2u;
+        y = static_cast<int>(key % static_cast<std::size_t>(kBoardHeight));
+        key /= static_cast<std::size_t>(kBoardHeight);
+        x = static_cast<int>(key % static_cast<std::size_t>(kOriginWidth)) + kOriginMinX;
+        key /= static_cast<std::size_t>(kOriginWidth);
+        rotation = static_cast<int>(key);
+    };
 
-        struct Next { Action action; StateKey key; };
-        std::vector<Next> next;
-        if (fits(board,piece,r,x-1,y)) next.push_back({Action::Left,{r,x-1,y,0}});
-        if (fits(board,piece,r,x+1,y)) next.push_back({Action::Right,{r,x+1,y,0}});
-        if (piece!=Piece::O) {
-            for (const auto& pair : {std::make_pair(Action::RotateCW,(r+1)%4),
-                                    std::make_pair(Action::RotateCCW,(r+3)%4)}) {
-                const auto kicks=rotation_kicks(piece,r,pair.second);
-                for (const auto kick:kicks) {
-                    const int nx=x+kick.x,ny=y+kick.y;
-                    if (fits(board,piece,pair.second,nx,ny)) {
-                        next.push_back({pair.first,{pair.second,nx,ny,piece==Piece::T?1:0}});
-                        break;
-                    }
-                }
+    if (start.x < kOriginMinX || start.x >= kBoardWidth + 3 ||
+        start.y < 0 || start.y >= kBoardHeight)
+        return std::nullopt;
+
+    std::array<FastParent, kStateCount> parents{};
+    std::array<std::uint8_t, kStateCount> visited{};
+    std::array<std::uint16_t, kStateCount> queue{};
+    const int initial_rotation = ((start.rotation % 4) + 4) % 4;
+    const std::size_t root = encode(initial_rotation, start.x, start.y,
+                                    start.last_action_rotation ? 1 : 0);
+    std::size_t head = 0;
+    std::size_t tail = 0;
+    queue[tail++] = static_cast<std::uint16_t>(root);
+    visited[root] = 1u;
+
+    const auto enqueue = [&](std::size_t from, int rotation, int x, int y,
+                             int last, Action action,
+                             auto& queue_ref, auto& tail_ref,
+                             auto& visited_ref, auto& parent_ref) {
+        if (x < kOriginMinX || x >= kBoardWidth + 3 ||
+            y < 0 || y >= kBoardHeight)
+            return;
+        const std::size_t key = encode(rotation, x, y, last);
+        if (visited_ref[key] || tail_ref >= kStateCount) return;
+        visited_ref[key] = 1u;
+        parent_ref[key] = FastParent{static_cast<std::uint16_t>(from), action, true};
+        queue_ref[tail_ref++] = static_cast<std::uint16_t>(key);
+    };
+
+    while (head < tail) {
+        const std::size_t state = queue[head++];
+        int rotation = 0, x = 0, y = 0, last = 0;
+        decode(state, rotation, x, y, last);
+
+        int drop_y = y;
+        while (fits(board, piece, rotation, x, drop_y + 1)) ++drop_y;
+        const PieceState dropped{piece, rotation, x, drop_y, last != 0};
+        if (target_equal(dropped, target.state, piece)) {
+            std::vector<Action> path;
+            std::size_t current = state;
+            while (current != root && parents[current].has_parent) {
+                path.push_back(parents[current].action);
+                current = parents[current].previous;
             }
+            std::reverse(path.begin(), path.end());
+            return path;
         }
-        for (const auto& candidate:next) {
-            if (seen.insert(candidate.key).second) {
-                parents[candidate.key]=Parent{state,candidate.action,true};
-                queue.push_back(candidate.key);
+
+        if (fits(board, piece, rotation, x - 1, y))
+            enqueue(state, rotation, x - 1, y, 0, Action::Left,
+                    queue, tail, visited, parents);
+        if (fits(board, piece, rotation, x + 1, y))
+            enqueue(state, rotation, x + 1, y, 0, Action::Right,
+                    queue, tail, visited, parents);
+
+        if (piece != Piece::O) {
+            for (const auto& pair : {
+                    std::make_pair(Action::RotateCW, (rotation + 1) % 4),
+                    std::make_pair(Action::RotateCCW, (rotation + 3) % 4)}) {
+                const auto kicks = rotation_kicks(piece, rotation, pair.second);
+                for (const auto kick : kicks) {
+                    const int nx = x + kick.x;
+                    const int ny = y + kick.y;
+                    if (!fits(board, piece, pair.second, nx, ny)) continue;
+                    enqueue(state, pair.second, nx, ny, piece == Piece::T ? 1 : 0,
+                            pair.first, queue, tail, visited, parents);
+                    break;
+                }
             }
         }
     }
