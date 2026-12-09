@@ -136,7 +136,16 @@ TOPBOT_MODULE_API int32_t topbot_calibration_check(
         const auto next_active = calibration->recognizer.detect_active_piece(
             frame, observed, settled, expected_piece, hint);
         if (next_active) {
-            const Board actual_settled = without_active_piece(observed, *next_active);
+            Board actual_settled = without_active_piece(observed, *next_active);
+            // During a line-clear animation the cleared rows can remain visible
+            // as complete rows for a few captured frames. Normalize the observed
+            // lock field with the same full-row rule as the game before comparing
+            // it with the planner's post-clear board. This is especially important
+            // for a four-line clear, where otherwise the transient full rows look
+            // like a large, permanent board mismatch.
+            const auto normalized = clear_full_lines(actual_settled);
+            if (normalized.second > 0)
+                actual_settled = normalized.first;
             fill_active(*output, *next_active);
             fill_diff(*output, settled, actual_settled);
             output->lock_found = 1u;
