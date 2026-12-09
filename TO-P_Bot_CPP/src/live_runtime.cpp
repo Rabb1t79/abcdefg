@@ -360,6 +360,10 @@ int run_live_bot(const LiveConfig& config) {
     std::optional<PieceState> active_piece_state;
     std::optional<Action> pending_action;
     std::optional<PieceState> pending_before_state;
+    std::vector<Action> pending_actions;
+    std::optional<PieceState> pending_expected_state;
+    std::optional<Board> pending_lock_board_candidate;
+    std::uint32_t pending_lock_stable_frames = 0;
     std::optional<std::vector<Action>> route_after_observation;
 
     std::uint64_t next_command_id = 1;
@@ -625,6 +629,10 @@ int run_live_bot(const LiveConfig& config) {
         expected_after_lock.reset();
         pending_action.reset();
         pending_before_state.reset();
+        pending_actions.clear();
+        pending_expected_state.reset();
+        pending_lock_board_candidate.reset();
+        pending_lock_stable_frames = 0;
         route_after_observation.reset();
         input_inflight = false;
         verification_pending = false;
@@ -739,8 +747,10 @@ int run_live_bot(const LiveConfig& config) {
         request.settled_board = manager->state().board;
         request.hint = active_piece_state;
         request.last_action_rotation = active_piece_state->last_action_rotation;
-        request.rotation_attempt = for_action &&
-            (pending_action == Action::RotateCW || pending_action == Action::RotateCCW);
+        request.rotation_attempt = for_action && std::any_of(
+            pending_actions.begin(), pending_actions.end(), [](Action action) {
+                return action == Action::RotateCW || action == Action::RotateCCW;
+            });
         request.target = active_plan->placement;
         if (!for_action && action_cycle_action && active_piece_state) {
             // Read-only confirmation after a mismatch; no key is sent.
@@ -751,8 +761,10 @@ int run_live_bot(const LiveConfig& config) {
             if (*pending_action == Action::Hold) {
                 request.expected_state = PieceState{active_plan->action_piece, 0, kSpawnX, kSpawnY, false};
             } else if (*pending_action != Action::HardDrop && pending_before_state) {
-                request.expected_state = predict_action_state(
-                    manager->state().board, *pending_before_state, *pending_action);
+                request.expected_state = pending_expected_state
+                    ? pending_expected_state
+                    : predict_action_state(manager->state().board,
+                                           *pending_before_state, *pending_action);
             }
         }
         if (for_action && pending_action == Action::Hold) {
@@ -836,7 +848,7 @@ int run_live_bot(const LiveConfig& config) {
               << "ms rotation_gap=" << effective_timing.rotation_gap_ms
               << "ms hold_press=" << effective_timing.hold_key_ms
               << "ms hard_drop_press=" << effective_timing.hard_drop_hold_ms
-              << "ms; each primitive waits for a fresh visual confirmation.\n";
+              << "ms; same-direction horizontal taps are grouped in bounded chunks before visual confirmation.\n";
 
     auto submit_one_action = [&](Action action) -> bool {
         if (!manager || !active_plan || !active_piece_state) return false;
@@ -873,7 +885,17 @@ int run_live_bot(const LiveConfig& config) {
         action_cycle_action = action;
         ++action_cycle_attempts;
         pending_action = action;
+        pending_actions.assign(1u, action);
         pending_before_state = active_piece_state;
+        pending_expected_state.reset();
+        if (action == Action::Left || action == Action::Right ||
+            action == Action::Down || action == Action::RotateCW ||
+            action == Action::RotateCCW) {
+            pending_expected_state = predict_action_state(
+                manager->state().board, *active_piece_state, action);
+        }
+        pending_lock_board_candidate.reset();
+        pending_lock_stable_frames = 0;
         input_inflight = true;
         verification_pending = false;
         route_waiting = false;
@@ -886,6 +908,75 @@ int run_live_bot(const LiveConfig& config) {
         return true;
     };
 
+
+
+    auto submit_horizontal_batch = [&](const std::vector<Action>& actions) -> bool {
+        if (!manager || !active_plan || !active_piece_state ||
+            actions.empty() || actions.size() > 4u)
+            return false;
+        const Action direction = actions.front();
+        if (direction != Action::Left && direction != Action::Right)
+            return false;
+        if (!std::all_of(actions.begin(), actions.end(),
+            [direction](Action action) { return action == direction; })) {
+            error = "A horizontal calibration batch must use one direction only.";
+            return false;
+        }
+
+        PieceState expected = *active_piece_state;
+        for (const Action action : actions) {
+            const auto next = predict_action_state(manager->state().board, expected, action);
+            if (!next || next->x == expected.x) {
+                error = "The planned horizontal batch crosses a blocked cell.";
+                return false;
+            }
+            expected = *next;
+        }
+
+        ModuleTiming timing = base_timing;
+        timing.default_hold_ms = horizontal_tap_ms;
+        timing = apply_speed(timing);
+
+        if (!action_cycle_action) {
+            action_cycle_started = Clock::now();
+            action_cycle_attempts = 0;
+        }
+        if (action_cycle_attempts >= 10u) {
+            error = "Ten calibrated horizontal chunks exhausted for this correction cycle.";
+            return false;
+        }
+
+        const auto command_id = next_command_id++;
+        if (!modules.submit_actions(actions, active_plan->action_piece, command_id,
+                                    manager->state().version, timing, &error)) {
+            diagnostics.event("calibrated_action_batch_rejected", manager->state(),
+                "count=" + std::to_string(actions.size()) + " error=" + error);
+            return false;
+        }
+
+        action_cycle_action = direction;
+        ++action_cycle_attempts;
+        pending_action = direction;
+        pending_actions = actions;
+        pending_before_state = active_piece_state;
+        pending_expected_state = expected;
+        pending_lock_board_candidate.reset();
+        pending_lock_stable_frames = 0;
+        input_inflight = true;
+        verification_pending = false;
+        route_waiting = false;
+        route_ready = false;
+        route_after_observation.reset();
+
+        std::cout << "[InputLane] cmd=" << command_id
+                  << " action=" << to_string(direction)
+                  << "x" << actions.size()
+                  << " from=(" << active_piece_state->x << ","
+                  << active_piece_state->y << ",r"
+                  << active_piece_state->rotation << ")"
+                  << " expected_x=" << expected.x << "\n";
+        return true;
+    };
 
     auto submit_current_plan_job = [&] {
         if (!manager || !active_piece_state || !manager->state().current_piece ||
@@ -901,6 +992,111 @@ int run_live_bot(const LiveConfig& config) {
         if (current_plan_job_id)
             std::cout << "[PlannerLane] submitted current-state job="
                       << current_plan_job_id << " epoch=" << current_plan_job_epoch << "\n";
+    };
+
+
+    auto finalize_lock = [&](const VisionResult& observation) -> bool {
+        if (!expected_after_lock || !manager || !active_plan ||
+            !manager->commit_lock_observed(
+                *active_plan, observation.actual_settled, &error)) {
+            const PieceState* active = observation.active ? &*observation.active : nullptr;
+            calibration_trace.write(calibration_record(
+                verification_step, Action::HardDrop,
+                "observed_lock_commit_rejected", active,
+                observation.total_us, observation.observed_board));
+            signal_recovery("Visual lock was found but model handoff failed: " + error);
+            return false;
+        }
+
+        const auto lock_difference = compare_boards(
+            expected_after_lock->board, observation.actual_settled);
+        ++pieces_played;
+        const auto transition = active_plan->predicted_transition;
+        lines_total += static_cast<std::uint64_t>(transition.lines_cleared);
+        predicted_game_points += transition.points;
+
+        if (observation.active) {
+            active_piece_state = *observation.active;
+            active_piece_state->last_action_rotation = false;
+        } else if (manager->state().current_piece) {
+            // The settled board can prove a lock before the next piece becomes
+            // visible during a clear animation. Use a spawn hint only; the next
+            // route still requires fresh visual localization before input.
+            active_piece_state = PieceState{
+                *manager->state().current_piece, 0, kSpawnX, kSpawnY, false};
+        } else {
+            active_piece_state.reset();
+        }
+
+        std::ostringstream result;
+        result << "lock_visual_confirmed"
+               << " board_match=" << (lock_difference.equal() ? 1 : 0)
+               << " missing=" << lock_difference.missing_cells
+               << " added=" << lock_difference.added_cells
+               << " predicted_lines=" << transition.lines_cleared
+               << " predicted_points=" << transition.points
+               << " next_spawn_visible=" << (observation.active ? 1 : 0);
+        calibration_trace.write(calibration_record(
+            verification_step, Action::HardDrop, result.str().c_str(),
+            active_piece_state ? &*active_piece_state : nullptr,
+            observation.total_us, observation.observed_board));
+        calibration_trace.write("[VerifyTiming] capture_us=" +
+            std::to_string(observation.capture_us) +
+            " recognition_us=" + std::to_string(observation.recognition_us) +
+            " total_us=" + std::to_string(observation.total_us));
+        diagnostics.event(lock_difference.equal()
+            ? "lock_visual_confirmed" : "lock_visual_reconciled",
+            manager->state(),
+            "actual settled board adopted; diff missing=" +
+            std::to_string(lock_difference.missing_cells) +
+            " added=" + std::to_string(lock_difference.added_cells));
+        std::cout << "Lock verified #" << pieces_played
+                  << " next="
+                  << (manager->state().current_piece
+                      ? std::string(1, to_char(*manager->state().current_piece))
+                      : std::string("(none)"))
+                  << " board_cells=" << manager->state().board.occupied_count()
+                  << " predicted_points=" << predicted_game_points
+                  << " visual_diff=" << lock_difference.missing_cells << "/"
+                  << lock_difference.added_cells
+                  << " total_lines=" << lines_total
+                  << " verify_us=" << observation.total_us
+                  << (observation.active ? "" : " waiting_for_spawn")
+                  << "\n";
+
+        const bool board_matched = lock_difference.equal();
+        active_plan.reset();
+        expected_after_lock.reset();
+        pending_action.reset();
+        pending_actions.clear();
+        pending_before_state.reset();
+        pending_expected_state.reset();
+        verification_pending = false;
+        action_cycle_action.reset();
+        action_cycle_attempts = 0;
+        pending_lock_board_candidate.reset();
+        pending_lock_stable_frames = 0;
+        route_waiting = false;
+        route_ready = false;
+        route_after_observation.reset();
+        hold_used_for_piece = false;
+        force_no_hold_for_current = false;
+        current_plan_job_id = 0;
+
+        if (!board_matched && !correction_pending)
+            enter_correction("settled board differed from prediction; actual board adopted");
+        if (correction_pending)
+            synchronize_after_correction();
+
+        if (pause_at_piece_boundary) {
+            pause_at_piece_boundary = false;
+            (void)modules.lifecycle_signal(LifecycleSignal::Pause);
+            modules.release_all();
+            running = false;
+            publish_status(LiveStatus::Paused);
+            std::cout << "Pause completed at a visually confirmed lock boundary. State is retained.\n";
+        }
+        return true;
     };
 
     auto shutdown_runtime = [&] {
@@ -1108,8 +1304,9 @@ int run_live_bot(const LiveConfig& config) {
             // a watchdog for a stalled capture lane, so allow scheduling/capture
             // jitter instead of assuming every fresh frame arrives in 17ms.
             const std::uint64_t calibration_frame_budget =
-                verification_pending && pending_action == Action::Hold ? 60u :
-                (verification_pending && pending_action == Action::HardDrop ? 90u : 10u);
+                route_waiting ? 60u :
+                (verification_pending && pending_action == Action::Hold ? 60u :
+                 (verification_pending && pending_action == Action::HardDrop ? 180u : 10u));
             constexpr std::uint64_t kWatchdogMsPerFrame = 25u;
             const std::int64_t calibration_timeout_ms =
                 static_cast<std::int64_t>(calibration_frame_budget * kWatchdogMsPerFrame);
@@ -1201,6 +1398,13 @@ int run_live_bot(const LiveConfig& config) {
                     last_slow_vision_report = Clock::now();
                 }
 
+                if (!observation.active &&
+                    verification_pending && pending_action == Action::HardDrop &&
+                    observation.lock_found && observation.board_match) {
+                    if (!finalize_lock(observation)) continue;
+                    continue;
+                }
+
                 if (!observation.active) {
                     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::now() - pending_started).count();
@@ -1248,6 +1452,7 @@ int run_live_bot(const LiveConfig& config) {
                     std::cout << "[HOLD] original piece "
                               << to_char(active_piece_state->piece)
                               << " is still active; HOLD will not be repeated this piece.\n";
+
                 } else if (verification_pending && pending_action == Action::HardDrop &&
                            !observation.lock_found) {
                     if (!observation.active || !active_plan ||
@@ -1259,98 +1464,39 @@ int run_live_bot(const LiveConfig& config) {
                     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::now() - pending_started).count();
                     if (elapsed >= calibration_timeout_ms || action_cycle_attempts >= 10u) {
-                        signal_recovery("Hard-drop did not lock within the 90-frame calibration budget.");
+                        signal_recovery("Hard-drop did not lock within the 180-frame calibration budget.");
                         continue;
                     }
                     std::cout << "[CalibrationDLL] status=0 old_piece_still_active; safe retry="
-                              << action_cycle_attempts << "\\n";
+                              << action_cycle_attempts << "\n";
                     pending_action.reset();
+                    pending_actions.clear();
+                    pending_expected_state.reset();
                     pending_before_state = active_piece_state;
                     verification_pending = false;
                     if (!submit_one_action(Action::HardDrop))
                         signal_recovery("Calibration retry rejected hard-drop: " + error);
                     continue;
                 } else if (verification_pending && pending_action == Action::HardDrop) {
-                    if (!expected_after_lock || !manager ||
-                        !manager->commit_lock_observed(
-                            *active_plan, observation.actual_settled, &error)) {
-                        calibration_trace.write(calibration_record(
-                            verification_step, Action::HardDrop,
-                            "observed_lock_commit_rejected", &*observation.active,
-                            observation.total_us, observation.observed_board));
-                        signal_recovery("Visual lock was found but model handoff failed: " + error);
-                        continue;
+                    // A mismatched post-lock field may be a line-clear animation
+                    // frame. Adopt it only after four consecutive captures show
+                    // the same settled board.
+                    if (!observation.board_match) {
+                        if (pending_lock_board_candidate &&
+                            *pending_lock_board_candidate == observation.actual_settled) {
+                            ++pending_lock_stable_frames;
+                        } else {
+                            pending_lock_board_candidate = observation.actual_settled;
+                            pending_lock_stable_frames = 1;
+                        }
+                        if (pending_lock_stable_frames < 4u) {
+                            calibration_trace.write("[LockCandidate] waiting_for_stable_board frames=" +
+                                std::to_string(pending_lock_stable_frames) + "/4");
+                            continue;
+                        }
                     }
-
-                    const auto lock_difference = compare_boards(
-                        expected_after_lock->board, observation.actual_settled);
-                    ++pieces_played;
-                    const auto transition = active_plan->predicted_transition;
-                    lines_total += static_cast<std::uint64_t>(transition.lines_cleared);
-                    predicted_game_points += transition.points;
-                    active_piece_state = *observation.active;
-                    active_piece_state->last_action_rotation = false;
-
-                    std::ostringstream result;
-                    result << "lock_visual_confirmed"
-                           << " board_match=" << (lock_difference.equal() ? 1 : 0)
-                           << " missing=" << lock_difference.missing_cells
-                           << " added=" << lock_difference.added_cells
-                           << " predicted_lines=" << transition.lines_cleared
-                           << " predicted_points=" << transition.points;
-                    calibration_trace.write(calibration_record(
-                        verification_step, Action::HardDrop, result.str().c_str(),
-                        &*active_piece_state, observation.total_us, observation.observed_board));
-                    calibration_trace.write("[VerifyTiming] capture_us=" +
-                        std::to_string(observation.capture_us) +
-                        " recognition_us=" + std::to_string(observation.recognition_us) +
-                        " total_us=" + std::to_string(observation.total_us));
-                    diagnostics.event(lock_difference.equal()
-                        ? "lock_visual_confirmed" : "lock_visual_reconciled",
-                        manager->state(),
-                        "actual settled board adopted; diff missing=" +
-                        std::to_string(lock_difference.missing_cells) +
-                        " added=" + std::to_string(lock_difference.added_cells));
-                    std::cout << "Lock verified #" << pieces_played
-                              << " next=" << to_char(*manager->state().current_piece)
-                              << " board_cells=" << manager->state().board.occupied_count()
-                              << " predicted_points=" << predicted_game_points
-                              << " visual_diff=" << lock_difference.missing_cells << "/"
-                              << lock_difference.added_cells
-                              << " total_lines=" << lines_total
-                              << " verify_us=" << observation.total_us << "\n";
-
-                    const bool board_matched = lock_difference.equal();
-                    active_plan.reset();
-                    expected_after_lock.reset();
-                    pending_action.reset();
-                    pending_before_state.reset();
-                    verification_pending = false;
-                    action_cycle_action.reset();
-                    action_cycle_attempts = 0;
-                    route_waiting = false;
-                    route_ready = false;
-                    route_after_observation.reset();
-                    hold_used_for_piece = false;
-                    force_no_hold_for_current = false;
-                    current_plan_job_id = 0;
-
-                    if (!board_matched && !correction_pending)
-                        enter_correction("settled board differed from prediction; actual board adopted");
-                    // A visually confirmed lock is a full-state synchronization
-                    // boundary. It also closes any correction that was opened
-                    // while waiting for the previous active-piece observation.
-                    if (correction_pending)
-                        synchronize_after_correction();
-
-                    if (pause_at_piece_boundary) {
-                        pause_at_piece_boundary = false;
-                        (void)modules.lifecycle_signal(LifecycleSignal::Pause);
-                        modules.release_all();
-                        running = false;
-                        publish_status(LiveStatus::Paused);
-                        std::cout << "Pause completed at a visually confirmed lock boundary. State is retained.\n";
-                    }
+                    if (!finalize_lock(observation)) continue;
+                    continue;
                 } else if (route_waiting) {
                     if (action_cycle_action && !observation.board_match) {
                         signal_recovery("Calibration.dll could not reconcile the settled board during correction.");
@@ -1418,29 +1564,37 @@ int run_live_bot(const LiveConfig& config) {
                     const PieceState before = pending_before_state.value_or(*observation.active);
                     const PieceState after = *observation.active;
                     active_piece_state = after;
-                    if (completed_action == Action::RotateCW ||
-                        completed_action == Action::RotateCCW) {
-                        // Preserve the recognizer's observed rotation result.
-                        // A failed rotation pulse must not be recorded as a
-                        // successful last-rotation action.
-                        active_piece_state->last_action_rotation =
-                            after.last_action_rotation;
-                    } else {
-                        active_piece_state->last_action_rotation = false;
-                    }
+                    const bool batch_has_rotation = std::any_of(
+                        pending_actions.begin(), pending_actions.end(), [](Action action) {
+                            return action == Action::RotateCW || action == Action::RotateCCW;
+                        });
+                    active_piece_state->last_action_rotation = batch_has_rotation
+                        ? after.last_action_rotation : false;
 
                     bool no_effect = false;
                     bool horizontal_deviation = false;
                     bool rotation_deviation = false;
-                    if (completed_action == Action::Left || completed_action == Action::Right) {
+                    const bool horizontal_batch = !pending_actions.empty() &&
+                        std::all_of(pending_actions.begin(), pending_actions.end(),
+                            [completed_action](Action action) {
+                                return action == completed_action &&
+                                    (action == Action::Left || action == Action::Right);
+                            });
+                    if (horizontal_batch) {
                         const int dx = after.x - before.x;
-                        const int expected_dx = completed_action == Action::Left ? -1 : 1;
+                        const int direction = completed_action == Action::Left ? -1 : 1;
+                        const int expected_dx = direction *
+                            static_cast<int>(pending_actions.size());
                         no_effect = dx == 0;
-                        horizontal_deviation = dx != 0 && dx != expected_dx;
+                        horizontal_deviation = dx != expected_dx;
                         if (no_effect) {
                             horizontal_tap_ms = std::min<std::uint32_t>(52u, horizontal_tap_ms + 4u);
                         } else if (horizontal_deviation) {
-                            horizontal_tap_ms = std::max<std::uint32_t>(10u, horizontal_tap_ms - 4u);
+                            const bool partial_forward = dx * direction > 0 &&
+                                std::abs(dx) < static_cast<int>(pending_actions.size());
+                            horizontal_tap_ms = partial_forward
+                                ? std::min<std::uint32_t>(52u, horizontal_tap_ms + 2u)
+                                : std::max<std::uint32_t>(10u, horizontal_tap_ms - 4u);
                         }
                     } else if (completed_action == Action::RotateCW ||
                                completed_action == Action::RotateCCW) {
@@ -1464,12 +1618,13 @@ int run_live_bot(const LiveConfig& config) {
 
                     if (no_effect || horizontal_deviation || rotation_deviation) {
                         const std::string reason = no_effect
-                            ? "input pulse had no positional effect; recalibrate pulse duration"
+                            ? "input pulse/batch had no positional effect; recalibrate pulse duration"
                             : (horizontal_deviation
-                                ? "horizontal pulse moved an unexpected number of cells; recalibrate from observed x"
+                                ? "horizontal pulse batch moved an unexpected number of cells; replan from observed x"
                                 : "rotation pulse advanced to an unexpected orientation; recalibrate rotation duration");
                         enter_correction(reason);
                         std::cout << "[Correct] action=" << to_string(completed_action)
+                                  << " count=" << pending_actions.size()
                                   << " no_effect=" << (no_effect ? 1 : 0)
                                   << " horizontal_deviation=" << (horizontal_deviation ? 1 : 0)
                                   << " rotation_deviation=" << (rotation_deviation ? 1 : 0)
@@ -1493,7 +1648,9 @@ int run_live_bot(const LiveConfig& config) {
                         active_plan.reset();
                         expected_after_lock.reset();
                         pending_action.reset();
+                        pending_actions.clear();
                         pending_before_state.reset();
+                        pending_expected_state.reset();
                         verification_pending = false;
                         route_waiting = false;
                         current_plan_job_id = 0;
@@ -1528,7 +1685,9 @@ int run_live_bot(const LiveConfig& config) {
                               << " epoch=" << coordinator.epoch() << "\n";
 
                     pending_action.reset();
+                    pending_actions.clear();
                     pending_before_state.reset();
+                    pending_expected_state.reset();
                     verification_pending = false;
                     if (observation.calibration_status == 1) {
                         action_cycle_action.reset();
@@ -1695,14 +1854,26 @@ int run_live_bot(const LiveConfig& config) {
 
         const Action next_action = route_after_observation->empty()
             ? Action::HardDrop : route_after_observation->front();
+        std::vector<Action> horizontal_chunk;
+        if (config.batch_execution &&
+            (next_action == Action::Left || next_action == Action::Right)) {
+            const Action direction = next_action;
+            for (const Action candidate : *route_after_observation) {
+                if (candidate != direction || horizontal_chunk.size() >= 4u) break;
+                horizontal_chunk.push_back(candidate);
+            }
+        }
         route_ready = false;
         route_after_observation.reset();
         if (next_action == Action::HardDrop && !expected_after_lock) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        if (!submit_one_action(next_action)) {
-            signal_recovery("Input lane rejected a calibrated primitive: " + error);
+        const bool submitted = horizontal_chunk.size() > 1u
+            ? submit_horizontal_batch(horizontal_chunk)
+            : submit_one_action(next_action);
+        if (!submitted) {
+            signal_recovery("Input lane rejected a calibrated action/chunk: " + error);
             continue;
         }
     }
