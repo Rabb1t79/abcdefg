@@ -328,7 +328,7 @@ int run_live_bot(const LiveConfig& config) {
               << "F9 start/pause | F8 manual vision dump | F10 exit\n"
               << "Lanes: Input worker | continuous Vision worker | 2 Planner workers | async logger\n"
               << "Coordinator: correction freezes planner logical time; vision keeps observing; all lanes resync by epoch.\n"
-              << "Verification budget: 10ms for capture + board + active-piece + corrective route compute.\n"
+              << "Vision timing: GDI capture latency is measured separately; slow but fresh frames remain valid.\n"
               << "Calibration log: topbot_live_calibration.log\n"
               << "Capture/recognition uses the i7-9700 CPU path. The GDI backend does not use the RTX 3070.\n"
               << "Start from a fresh single-player game with an empty field. HOLD initial="
@@ -382,6 +382,7 @@ int run_live_bot(const LiveConfig& config) {
     std::uint32_t hard_drop_tap_ms = base_timing.hard_drop_hold_ms;
     Clock::time_point pending_started{};
     Clock::time_point last_wait_report{};
+    Clock::time_point last_slow_vision_report = Clock::now() - std::chrono::seconds(1);
 
     auto discard_preplan = [&] {
         if (preplan_job_id) planner_lane.discard(preplan_job_id);
@@ -886,27 +887,27 @@ int run_live_bot(const LiveConfig& config) {
                 ++wait_samples;
                 ++verification_step;
 
-                if (observation.total_us > 10000) {
-                    calibration_trace.write(calibration_record(
-                        verification_step,
-                        pending_action.value_or(Action::Left),
-                        "sample_over_10ms_rejected",
-                        observation.active ? &*observation.active : nullptr,
-                        observation.total_us, observation.observed_board));
-                    calibration_trace.write("[VerifyTiming] capture_us=" +
+                // Capture latency is not a validity test. GDI BitBlt can take
+                // 10-15ms on a 800x600 desktop capture even though recognition is
+                // only a few hundred microseconds. The frame is fresh (sequence
+                // checked above), so keep and evaluate it instead of freezing lanes.
+                const auto vision_compute_us = observation.recognition_us + observation.route_us;
+                if ((observation.capture_us > 10000 || vision_compute_us > 10000) &&
+                    Clock::now() - last_slow_vision_report >= std::chrono::seconds(1)) {
+                    calibration_trace.write("[VisionTiming] slow_sample_accepted capture_us=" +
                         std::to_string(observation.capture_us) +
+                        " compute_us=" + std::to_string(vision_compute_us) +
                         " recognition_us=" + std::to_string(observation.recognition_us) +
                         " route_us=" + std::to_string(observation.route_us) +
                         " total_us=" + std::to_string(observation.total_us));
-                    if (!correction_pending)
-                        enter_correction("verification sample exceeded the 10ms compute budget");
-                    std::cout << "[VisionLane] over budget " << observation.total_us
-                              << "us (capture=" << observation.capture_us
-                              << " recognition=" << observation.recognition_us
-                              << " route=" << observation.route_us
-                              << "); discard and resample.\n";
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                } else if (!observation.active) {
+                    std::cout << "[VisionTiming] slow sample accepted capture="
+                              << observation.capture_us << "us compute="
+                              << vision_compute_us << "us total="
+                              << observation.total_us << "us; frame retained.\\n";
+                    last_slow_vision_report = Clock::now();
+                }
+
+                if (!observation.active) {
                     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::now() - pending_started).count();
                     if (Clock::now() - last_wait_report >= std::chrono::milliseconds(250)) {
