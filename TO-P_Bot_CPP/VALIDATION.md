@@ -20,7 +20,7 @@ The feature branch feat/tetris-native-modules-phase1 now contains four DLL targe
 - TopBot.Reflex.dll
 - TopBot.Lifecycle.dll
 
-The Host dynamically loads all four and validates ABI v1. The controller now submits one primitive at a time, drains the input event, captures the board, localizes the active piece, and replans from the observed position. HOLD is latched once per piece. After hard drop, the next active piece is identified and the observed settled board is adopted before advancing the model.
+The Host dynamically loads all four and validates ABI v1. The controller now submits one primitive at a time, drains the input event, captures the board, localizes the active piece, and computes the corrective route from the observed position before it can send the next primitive. The route calculation is included in the measured verification budget. HOLD is latched once per piece. After hard drop, the next active piece is identified and the observed settled board is adopted before advancing the model.
 
 A 10ms wall-clock verification budget is enforced for accepted samples. Over-budget samples are logged and rejected; no next movement is issued from them. The capture and recognition timings still require measurement on the target Windows 10 machine.
 
