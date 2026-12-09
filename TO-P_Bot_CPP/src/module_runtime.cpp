@@ -417,6 +417,98 @@ bool NativeModuleRuntime::submit_action(Action action, Piece piece,
 #endif
 }
 
+
+bool NativeModuleRuntime::submit_actions(const std::vector<Action>& actions,
+                                         Piece piece,
+                                         std::uint64_t command_id,
+                                         std::uint64_t state_version,
+                                         const ModuleTiming& timing,
+                                         std::string* error) {
+#ifdef _WIN32
+    if (!loaded() || command_id == 0 || state_version == 0) {
+        if (error) *error = "Native modules are not initialized or the action-batch identity is invalid.";
+        return false;
+    }
+    if (actions.empty() || actions.size() > 16u) {
+        if (error) *error = "A calibrated action batch must contain between 1 and 16 movement actions.";
+        return false;
+    }
+    if (impl_->last_state == ModuleExecutionState::WaitingAccept ||
+        impl_->last_state == ModuleExecutionState::Running) {
+        if (error) *error = "The previous native input sequence is still active.";
+        return false;
+    }
+
+    std::array<std::uint32_t, 16> route{};
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        if (actions[i] > Action::RotateCCW) {
+            if (error) *error = "Calibrated action batches may contain movement/rotation primitives only.";
+            return false;
+        }
+        route[i] = static_cast<std::uint32_t>(actions[i]);
+    }
+
+    TopbotMovementIntent intent{};
+    intent.struct_size = sizeof(intent);
+    intent.piece_type = static_cast<std::uint32_t>(piece);
+    intent.route_count = static_cast<std::uint32_t>(actions.size());
+    intent.route_actions = route.data();
+
+    TopbotMovementConfig config{};
+    config.struct_size = sizeof(config);
+    config.default_hold_ms = timing.default_hold_ms;
+    config.hold_key_ms = timing.hold_key_ms;
+    config.i_rotation_hold_ms = timing.i_rotation_hold_ms;
+    config.hard_drop_hold_ms = timing.hard_drop_hold_ms;
+    config.inter_action_gap_ms = timing.inter_action_gap_ms;
+    config.rotation_gap_ms = timing.rotation_gap_ms;
+    config.post_rotation_settle_ms = timing.post_rotation_settle_ms;
+    config.post_drop_settle_ms = timing.post_drop_settle_ms;
+
+    std::array<TopbotInputPulse, 32> pulses{};
+    std::uint32_t pulse_count = 0;
+    const auto compiled = impl_->movement_compile(
+        &intent, &config, pulses.data(), static_cast<std::uint32_t>(pulses.size()), &pulse_count);
+    if (compiled != 0 || pulse_count != actions.size()) {
+        if (error) *error = "Movement.dll failed to compile the calibrated action batch.";
+        return false;
+    }
+
+    std::uint64_t estimate_ms = 0;
+    for (std::uint32_t i = 0; i < pulse_count; ++i)
+        estimate_ms += pulses[i].hold_ms + pulses[i].gap_after_ms;
+    if (estimate_ms > 4000u) {
+        if (error) *error = "The bounded action batch exceeds its execution budget.";
+        return false;
+    }
+    const auto timeout_ms = static_cast<std::uint32_t>(estimate_ms + 900u);
+    const auto submitted = impl_->input_submit(
+        impl_->input, command_id, pulses.data(), pulse_count);
+    if (submitted != 0) {
+        if (error) *error = "Input.dll rejected the calibrated action batch (code " +
+                            std::to_string(submitted) + ").";
+        return false;
+    }
+    const auto reflex = impl_->reflex_begin(
+        impl_->reflex, command_id, state_version, pulse_count, timeout_ms);
+    if (reflex != 0) {
+        (void)impl_->input_cancel(impl_->input, command_id);
+        if (error) *error = "Reflex.dll rejected the calibrated action batch (code " +
+                            std::to_string(reflex) + ").";
+        return false;
+    }
+    impl_->command_id = command_id;
+    impl_->last_state = ModuleExecutionState::WaitingAccept;
+    impl_->protocol_failed = false;
+    impl_->protocol_error.clear();
+    return true;
+#else
+    (void)actions; (void)piece; (void)command_id; (void)state_version; (void)timing;
+    if (error) *error = "Native DLL action batches require Windows.";
+    return false;
+#endif
+}
+
 ModulePollResult NativeModuleRuntime::poll() {
     ModulePollResult result;
 #ifdef _WIN32
