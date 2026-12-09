@@ -344,6 +344,8 @@ int run_live_bot(const LiveConfig& config) {
     std::optional<PieceState> active_piece_state;
     std::optional<Action> pending_action;
     std::optional<PieceState> pending_before_state;
+    std::optional<std::vector<Action>> verified_route_after_sample;
+    bool verified_route_ready = false;
     std::uint64_t next_command_id = 1;
     std::uint64_t pieces_played = 0;
     std::uint64_t lines_total = 0;
@@ -393,6 +395,8 @@ int run_live_bot(const LiveConfig& config) {
         pending_before_state = active_piece_state;
         input_inflight = true;
         verification_pending = false;
+        verified_route_ready = false;
+        verified_route_after_sample.reset();
         no_motion_samples = 0;
         return true;
     };
