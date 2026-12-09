@@ -833,14 +833,6 @@ int run_live_bot(const LiveConfig& config) {
         }
         timing = apply_speed(timing);
 
-        const auto command_id = next_command_id++;
-        if (!modules.submit_action(action, active_plan->action_piece, command_id,
-                                   manager->state().version, timing, &error)) {
-            diagnostics.event("calibrated_action_rejected", manager->state(),
-                "action=" + to_string(action) + " error=" + error);
-            return false;
-        }
-
         if (!action_cycle_action) {
             action_cycle_started = Clock::now();
             action_cycle_attempts = 0;
@@ -849,6 +841,15 @@ int run_live_bot(const LiveConfig& config) {
             error = "Ten-frame correction budget exhausted for this action cycle.";
             return false;
         }
+
+        const auto command_id = next_command_id++;
+        if (!modules.submit_action(action, active_plan->action_piece, command_id,
+                                   manager->state().version, timing, &error)) {
+            diagnostics.event("calibrated_action_rejected", manager->state(),
+                "action=" + to_string(action) + " error=" + error);
+            return false;
+        }
+
         action_cycle_action = action;
         ++action_cycle_attempts;
         pending_action = action;
