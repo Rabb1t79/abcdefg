@@ -164,8 +164,8 @@ void start_or_toggle(AppState* state) {
         state->control->speed_percent.store(speeds[std::clamp(speed_index, 0, 5)]);
         const int depth_index = static_cast<int>(SendMessageW(state->depthCombo, CB_GETCURSEL, 0, 0));
         state->config.search_depth = depth_index == 1 ? 3 : 2;
-        const int mode_index = static_cast<int>(SendMessageW(state->modeCombo, CB_GETCURSEL, 0, 0));
-        state->config.batch_execution = mode_index == 0;
+        // Every primitive is individually verified by Calibration.dll.
+        state->config.batch_execution = false;
         state->config.beam_width = 8;
         state->config.control = state->control;
         state->control->command.store(static_cast<int>(topbot::LiveCommand::Toggle));
@@ -256,9 +256,10 @@ void create_ui(AppState* state) {
     make_control(state->window, instance, L"STATIC", L"执行模式：", SS_LEFT, 690, 18, 75, 24, 0);
     state->modeCombo = make_control(state->window, instance, L"COMBOBOX", L"",
         CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 765, 14, 160, 130, kIdMode);
-    SendMessageW(state->modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"连续批量（推荐）"));
-    SendMessageW(state->modeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"逐步校准（慢速）"));
+    SendMessageW(state->modeCombo, CB_ADDSTRING, 0,
+        reinterpret_cast<LPARAM>(L"逐步校准（每个动作单独核查）"));
     SendMessageW(state->modeCombo, CB_SETCURSEL, 0, 0);
+    EnableWindow(state->modeCombo, FALSE);
 
     state->toggleButton = make_control(state->window, instance, L"BUTTON", L"开始 / 继续",
         BS_PUSHBUTTON | WS_TABSTOP, 18, 58, 130, 34, kIdToggle);
@@ -278,8 +279,8 @@ void create_ui(AppState* state) {
         WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL |
         ES_NOHIDESEL | WS_TABSTOP, 18, 166, 910, 430, kIdLog);
     append_log(state, "[GUI] TO-P Bot 控制面板已就绪。");
-    append_log(state, "[GUI] 默认连续批量模式：路线一次执行，棋盘在锁定后核对。");
-    append_log(state, "[GUI] 连续模式中暂停会等当前方块锁定并完成视觉确认。");
+    append_log(state, "[GUI] 已启用逐动作校准：移动、旋转、HOLD、强降均须核查后放行。");
+    append_log(state, "[GUI] 单次校准最多 10 帧；无法确认时保护性停止，不盲目继续。");
 }
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {

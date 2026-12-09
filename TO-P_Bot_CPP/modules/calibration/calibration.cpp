@@ -66,6 +66,7 @@ void fill_diff(TopbotCalibrationResult& out, const Board& expected,
 } // namespace
 
 struct TopbotCalibration {
+    TopbotCalibration() : recognizer(topbot::VisionConfig{}) {}
     topbot::BoardRecognizer recognizer;
 };
 
@@ -76,7 +77,7 @@ TOPBOT_MODULE_API uint32_t topbot_calibration_abi_version(void) {
 }
 
 TOPBOT_MODULE_API TopbotCalibration* topbot_calibration_create(void) {
-    try { return new TopbotCalibration{}; }
+    try { return new TopbotCalibration(); }
     catch (...) { return nullptr; }
 }
 
@@ -126,7 +127,7 @@ TOPBOT_MODULE_API int32_t topbot_calibration_check(
     const std::optional<PieceState> hint = request->expected_state_valid
         ? std::optional<PieceState>(PieceState{
             expected_piece, request->expected_rotation, request->expected_x,
-            request->expected_y, false})
+            request->expected_y, request->expected_last_action_rotation != 0u})
         : std::nullopt;
 
     if (request->resolve_lock) {

@@ -52,7 +52,7 @@ struct LiveConfig {
     int poll_interval_ms{8};
     bool allow_hold{true};
     bool use_top_evaluator{true};
-    bool batch_execution{true};
+    bool batch_execution{false};
     std::shared_ptr<LiveControl> control{};
 };
 

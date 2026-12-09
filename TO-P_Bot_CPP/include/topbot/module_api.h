@@ -197,6 +197,7 @@ typedef struct TopbotCalibrationRequest {
     uint32_t expected_piece;
     uint32_t expected_action;
     uint32_t expected_state_valid;
+    uint32_t expected_last_action_rotation;
     int32_t expected_x;
     int32_t expected_y;
     int32_t expected_rotation;

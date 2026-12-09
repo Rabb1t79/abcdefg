@@ -2,6 +2,7 @@
 
 #include "topbot/diagnostics.hpp"
 #include "topbot/board.hpp"
+#include "topbot/rules.hpp"
 #include "topbot/planner.hpp"
 #include "topbot/state_manager.hpp"
 #include "topbot/vision.hpp"
@@ -381,6 +382,9 @@ int run_live_bot(const LiveConfig& config) {
     std::uint32_t hold_tap_ms = base_timing.hold_key_ms;
     std::uint32_t hard_drop_tap_ms = base_timing.hard_drop_hold_ms;
     Clock::time_point pending_started{};
+    Clock::time_point action_cycle_started{};
+    std::optional<Action> action_cycle_action;
+    std::uint32_t action_cycle_attempts = 0;
     Clock::time_point last_wait_report{};
     Clock::time_point last_slow_vision_report = Clock::now() - std::chrono::seconds(1);
 
@@ -686,6 +690,40 @@ int run_live_bot(const LiveConfig& config) {
         std::cout << reason << "\n";
     };
 
+    auto predict_action_state = [&](const Board& board, PieceState before,
+                                   Action action) -> std::optional<PieceState> {
+        PieceState next = before;
+        switch (action) {
+        case Action::Left:
+            if (fits(board, before.piece, before.rotation, before.x - 1, before.y)) --next.x;
+            return next;
+        case Action::Right:
+            if (fits(board, before.piece, before.rotation, before.x + 1, before.y)) ++next.x;
+            return next;
+        case Action::Down:
+            if (fits(board, before.piece, before.rotation, before.x, before.y + 1)) ++next.y;
+            return next;
+        case Action::RotateCW:
+        case Action::RotateCCW: {
+            if (before.piece == Piece::O) return next;
+            const int to = (before.rotation + (action == Action::RotateCW ? 1 : 3)) % 4;
+            for (const auto kick : rotation_kicks(before.piece, before.rotation, to)) {
+                const int nx = before.x + kick.x, ny = before.y + kick.y;
+                if (fits(board, before.piece, to, nx, ny)) {
+                    next.rotation = to; next.x = nx; next.y = ny;
+                    next.last_action_rotation = true;
+                    return next;
+                }
+            }
+            return next;
+        }
+        case Action::Hold:
+        case Action::HardDrop:
+            return std::nullopt;
+        }
+        return std::nullopt;
+    };
+
     auto request_active_observation = [&](bool for_action) -> bool {
         if (!manager || !active_plan || !active_piece_state) return false;
         VisionRequest request;
@@ -699,11 +737,21 @@ int run_live_bot(const LiveConfig& config) {
         request.rotation_attempt = for_action &&
             (pending_action == Action::RotateCW || pending_action == Action::RotateCCW);
         request.target = active_plan->placement;
+        if (for_action && pending_action) {
+            request.expected_action = *pending_action;
+            if (*pending_action == Action::Hold) {
+                request.expected_state = PieceState{active_plan->action_piece, 0, kSpawnX, kSpawnY, false};
+            } else if (*pending_action != Action::HardDrop && pending_before_state) {
+                request.expected_state = predict_action_state(
+                    manager->state().board, *pending_before_state, *pending_action);
+            }
+        }
         if (for_action && pending_action == Action::Hold) {
             request.hint = PieceState{active_plan->action_piece, 0, kSpawnX, kSpawnY, false};
             if (manager->state().current_piece) {
                 request.fallback_piece = *manager->state().current_piece;
                 request.fallback_hint = pending_before_state;
+                request.fallback_settled_board = manager->state().board;
             }
         }
         if (for_action && pending_action == Action::HardDrop) {
@@ -716,14 +764,22 @@ int run_live_bot(const LiveConfig& config) {
             request.rotation_attempt = false;
             request.target.reset();
             request.resolve_lock = true;
+            request.expected_action = Action::HardDrop;
+            request.expected_state.reset();
+            if (manager->state().current_piece) {
+                request.fallback_piece = *manager->state().current_piece;
+                request.fallback_hint = pending_before_state;
+                request.fallback_settled_board = manager->state().board;
+            }
         }
 
         active_vision_request_id = request.request_id;
         vision_after_sequence = request.after_sequence;
         last_vision_sequence = request.after_sequence;
         wait_samples = 0;
-        pending_started = Clock::now();
-        last_wait_report = pending_started;
+        pending_started = for_action && action_cycle_action
+            ? action_cycle_started : Clock::now();
+        last_wait_report = Clock::now();
         last_wait_report_ms = coordinator.logical_elapsed_ms();
         vision_lane.request(request);
         if (for_action) {
@@ -781,6 +837,12 @@ int run_live_bot(const LiveConfig& config) {
             return false;
         }
 
+        if (!action_cycle_action || *action_cycle_action != action) {
+            action_cycle_action = action;
+            action_cycle_started = Clock::now();
+            action_cycle_attempts = 0;
+        }
+        ++action_cycle_attempts;
         pending_action = action;
         pending_before_state = active_piece_state;
         input_inflight = true;
@@ -795,55 +857,6 @@ int run_live_bot(const LiveConfig& config) {
         return true;
     };
 
-
-    auto submit_batch_route = [&]() -> bool {
-        if (!manager || !active_plan || !active_piece_state || !route_after_observation)
-            return false;
-        Plan batch_plan = *active_plan;
-        // HOLD has already been sent and visually verified as a separate operation.
-        batch_plan.use_hold = false;
-        batch_plan.placement.route = *route_after_observation;
-
-        ModuleTiming timing = base_timing;
-        timing.default_hold_ms = horizontal_tap_ms;
-        timing.i_rotation_hold_ms = i_rotation_tap_ms;
-        timing.hard_drop_hold_ms = hard_drop_tap_ms;
-        timing = apply_speed(timing);
-
-        const std::size_t route_steps = batch_plan.placement.route.size();
-        const bool will_hard_drop = batch_plan.predicted_transition.tspin_kind == 0;
-        if (route_steps == 0 && !will_hard_drop) {
-            pending_action = Action::HardDrop;
-            pending_before_state = active_piece_state;
-            route_ready = false;
-            route_after_observation.reset();
-            return request_active_observation(true);
-        }
-        const auto command_id = next_command_id++;
-        if (!modules.submit_placement(batch_plan, command_id, timing, &error)) {
-            diagnostics.event("batch_route_rejected", manager->state(),
-                "steps=" + std::to_string(route_steps) + " error=" + error);
-            return false;
-        }
-
-        // HardDrop is the lock-boundary verification marker. T-spin routes omit
-        // the physical hard-drop pulse and wait for the game's natural lock.
-        pending_action = Action::HardDrop;
-        pending_before_state = active_piece_state;
-        input_inflight = true;
-        verification_pending = false;
-        route_waiting = false;
-        route_ready = false;
-        route_after_observation.reset();
-        std::cout << "[InputLane] batch cmd=" << command_id
-                  << " steps=" << route_steps
-                  << " hard_drop=" << (will_hard_drop ? 1 : 0)
-                  << " from=(" << active_piece_state->x << ","
-                  << active_piece_state->y << ",r" << active_piece_state->rotation << ")"
-                  << " speed=" << (config.control ? config.control->speed_percent.load() : 100)
-                  << "%\n";
-        return true;
-    };
 
     auto submit_current_plan_job = [&] {
         if (!manager || !active_piece_state || !manager->state().current_piece ||
@@ -1062,14 +1075,15 @@ int run_live_bot(const LiveConfig& config) {
         if (verification_pending || route_waiting) {
             const auto request_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 Clock::now() - pending_started).count();
-            if (request_age_ms >= 5000) {
+            constexpr std::int64_t kMaxCalibrationMs = 167;
+            if (request_age_ms >= kMaxCalibrationMs) {
                 const std::string stage = verification_pending && pending_action
                     ? to_string(*pending_action) : std::string("route-localization");
                 calibration_trace.write("[Coordinator] visual request timeout stage=" + stage +
                     " elapsed_ms=" + std::to_string(request_age_ms));
-                signal_recovery("Visual verification timed out after " +
+                signal_recovery("10-frame calibration deadline exceeded after " +
                     std::to_string(request_age_ms) + "ms at stage " + stage +
-                    "; controller stopped instead of waiting indefinitely.");
+                    "; no unverified next action will be sent.");
                 continue;
             }
             VisionResult observation;
@@ -1100,6 +1114,13 @@ int run_live_bot(const LiveConfig& config) {
                 last_vision_sequence = observation.sequence;
                 ++wait_samples;
                 ++verification_step;
+                calibration_trace.write("[CalibrationDLL] status=" +
+                    std::to_string(observation.calibration_status) +
+                    " lock_found=" + std::to_string(observation.lock_found ? 1 : 0) +
+                    " board_match=" + std::to_string(observation.board_match ? 1 : 0) +
+                    " missing=" + std::to_string(observation.missing_cells) +
+                    " added=" + std::to_string(observation.added_cells) +
+                    " frame=" + std::to_string(observation.sequence));
 
                 // Capture latency is not a validity test. GDI BitBlt can take
                 // 10-15ms on a 800x600 desktop capture even though recognition is
@@ -1136,8 +1157,14 @@ int run_live_bot(const LiveConfig& config) {
                             nullptr, observation.total_us, observation.observed_board));
                         last_wait_report = Clock::now();
                     }
-                    if (waited >= 300 && !correction_pending)
-                        enter_correction("active-piece localization missed; wait for a verified visual correction");
+                    if (!observation.error.empty()) {
+                        signal_recovery("Calibration.dll error: " + observation.error);
+                        continue;
+                    }
+                    if (wait_samples >= 10u || waited >= 167) {
+                        signal_recovery("Active piece remained unlocalized after ten calibration frames.");
+                        continue;
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 } else if (verification_pending && pending_action == Action::Hold &&
                            observation.fallback_match) {
@@ -1158,6 +1185,28 @@ int run_live_bot(const LiveConfig& config) {
                     std::cout << "[HOLD] original piece "
                               << to_char(active_piece_state->piece)
                               << " is still active; HOLD will not be repeated this piece.\n";
+                } else if (verification_pending && pending_action == Action::HardDrop &&
+                           !observation.lock_found) {
+                    if (!observation.active || !active_plan ||
+                        observation.active->piece != active_plan->action_piece) {
+                        signal_recovery("Hard-drop result is ambiguous; refusing unsafe retry.");
+                        continue;
+                    }
+                    active_piece_state = *observation.active;
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now() - action_cycle_started).count();
+                    if (elapsed >= 167 || action_cycle_attempts >= 10u) {
+                        signal_recovery("Hard-drop did not lock within the ten-frame calibration budget.");
+                        continue;
+                    }
+                    std::cout << "[CalibrationDLL] status=0 old_piece_still_active; safe retry="
+                              << action_cycle_attempts << "\\n";
+                    pending_action.reset();
+                    pending_before_state = active_piece_state;
+                    verification_pending = false;
+                    if (!submit_one_action(Action::HardDrop))
+                        signal_recovery("Calibration retry rejected hard-drop: " + error);
+                    continue;
                 } else if (verification_pending && pending_action == Action::HardDrop) {
                     if (!expected_after_lock || !manager ||
                         !manager->commit_lock_observed(
@@ -1214,6 +1263,8 @@ int run_live_bot(const LiveConfig& config) {
                     pending_action.reset();
                     pending_before_state.reset();
                     verification_pending = false;
+                    action_cycle_action.reset();
+                    action_cycle_attempts = 0;
                     route_waiting = false;
                     route_ready = false;
                     route_after_observation.reset();
@@ -1276,6 +1327,10 @@ int run_live_bot(const LiveConfig& config) {
                                   << " verify_us=" << observation.total_us << "\n";
                     }
                 } else if (verification_pending && pending_action && active_plan && manager) {
+                    if (!observation.board_match) {
+                        signal_recovery("Calibration.dll detected settled-board mismatch during a non-lock action.");
+                        continue;
+                    }
                     const Action completed_action = *pending_action;
                     const PieceState before = pending_before_state.value_or(*observation.active);
                     const PieceState after = *observation.active;
@@ -1385,6 +1440,8 @@ int run_live_bot(const LiveConfig& config) {
                     pending_action.reset();
                     pending_before_state.reset();
                     verification_pending = false;
+                    action_cycle_action.reset();
+                    action_cycle_attempts = 0;
                     if (completed_action == Action::Hold)
                         hold_used_for_piece = true;
                 }
@@ -1537,24 +1594,17 @@ int run_live_bot(const LiveConfig& config) {
             continue;
         }
 
-        if (config.batch_execution) {
-            if (!submit_batch_route()) {
-                signal_recovery("Input lane rejected the continuous placement route: " + error);
-                continue;
-            }
-        } else {
-            const Action next_action = route_after_observation->empty()
-                ? Action::HardDrop : route_after_observation->front();
-            route_ready = false;
-            route_after_observation.reset();
-            if (next_action == Action::HardDrop && !expected_after_lock) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                continue;
-            }
-            if (!submit_one_action(next_action)) {
-                signal_recovery("Input lane rejected a calibrated primitive: " + error);
-                continue;
-            }
+        const Action next_action = route_after_observation->empty()
+            ? Action::HardDrop : route_after_observation->front();
+        route_ready = false;
+        route_after_observation.reset();
+        if (next_action == Action::HardDrop && !expected_after_lock) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        if (!submit_one_action(next_action)) {
+            signal_recovery("Input lane rejected a calibrated primitive: " + error);
+            continue;
         }
     }
 }

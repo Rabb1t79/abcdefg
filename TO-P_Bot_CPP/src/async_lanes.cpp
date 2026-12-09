@@ -1,5 +1,6 @@
 #include "topbot/async_lanes.hpp"
 
+#include "topbot/calibration_module.hpp"
 #include "topbot/rules.hpp"
 
 #include <algorithm>
@@ -171,8 +172,20 @@ std::string AsyncVisionLane::last_capture_error() const {
 }
 
 void AsyncVisionLane::run() {
-    Win32WindowCapture capture(title_token_);
+    CalibrationModule calibration;
     std::string error;
+    if (!calibration.load(&error)) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_capture_error_ = error;
+            startup_complete_ = true;
+            started_ok_ = false;
+        }
+        cv_.notify_all();
+        return;
+    }
+
+    Win32WindowCapture capture(title_token_);
     if (!capture.locate(&error)) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -193,23 +206,27 @@ void AsyncVisionLane::run() {
 
     BoardRecognizer recognizer;
     Frame frame;
+    constexpr auto kCaptureFramePeriod = std::chrono::microseconds(16667);
+    auto next_capture = std::chrono::steady_clock::now();
     auto last_queue_scan = std::chrono::steady_clock::now() -
                            std::chrono::milliseconds(100);
     while (!stopping_.load()) {
+        const auto before_capture = std::chrono::steady_clock::now();
+        if (before_capture < next_capture)
+            std::this_thread::sleep_until(next_capture);
         const auto sample_begin = std::chrono::steady_clock::now();
+        next_capture = sample_begin + kCaptureFramePeriod;
         error.clear();
         if (!capture.capture(frame, &error)) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 last_capture_error_ = error;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            std::this_thread::sleep_until(next_capture);
             continue;
         }
 
         const auto capture_end = std::chrono::steady_clock::now();
-        const Board observed = recognizer.read_board(frame);
-        const auto recognition_end = std::chrono::steady_clock::now();
 
         if (capture_end - last_queue_scan >= std::chrono::milliseconds(80)) {
             auto queue = recognizer.read_queue(frame);
@@ -234,51 +251,90 @@ void AsyncVisionLane::run() {
             result.request_id = request_copy->request_id;
             result.epoch = request_copy->epoch;
             result.sequence = frame.sequence;
-            result.observed_board = observed;
             result.capture_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 capture_end - sample_begin).count();
+
+            TopbotCalibrationRequest calibration_request{};
+            calibration_request.struct_size = sizeof(calibration_request);
+            calibration_request.expected_piece =
+                static_cast<std::uint32_t>(request_copy->expected_piece);
+            calibration_request.expected_action =
+                static_cast<std::uint32_t>(request_copy->expected_action);
+            calibration_request.expected_state_valid =
+                request_copy->expected_state ? 1u : 0u;
+            calibration_request.expected_last_action_rotation =
+                request_copy->last_action_rotation ? 1u : 0u;
+            if (request_copy->expected_state) {
+                calibration_request.expected_x = request_copy->expected_state->x;
+                calibration_request.expected_y = request_copy->expected_state->y;
+                calibration_request.expected_rotation = request_copy->expected_state->rotation;
+                calibration_request.expected_last_action_rotation =
+                    request_copy->expected_state->last_action_rotation ? 1u : 0u;
+            }
+            calibration_request.resolve_lock = request_copy->resolve_lock ? 1u : 0u;
+            calibration_request.fallback_valid = request_copy->fallback_piece ? 1u : 0u;
+            if (request_copy->fallback_piece) {
+                calibration_request.fallback_piece =
+                    static_cast<std::uint32_t>(*request_copy->fallback_piece);
+                calibration_request.fallback_x = request_copy->fallback_hint
+                    ? request_copy->fallback_hint->x : kSpawnX;
+                calibration_request.fallback_y = request_copy->fallback_hint
+                    ? request_copy->fallback_hint->y : kSpawnY;
+                calibration_request.fallback_rotation = request_copy->fallback_hint
+                    ? request_copy->fallback_hint->rotation : 0;
+                calibration_request.fallback_last_action_rotation =
+                    request_copy->fallback_hint &&
+                    request_copy->fallback_hint->last_action_rotation ? 1u : 0u;
+                const Board& fallback_board = request_copy->fallback_settled_board
+                    ? *request_copy->fallback_settled_board : request_copy->settled_board;
+                std::copy(fallback_board.rows.begin(), fallback_board.rows.end(),
+                          calibration_request.fallback_settled_rows);
+            }
+            std::copy(request_copy->settled_board.rows.begin(),
+                      request_copy->settled_board.rows.end(),
+                      calibration_request.settled_rows);
+
+            TopbotCalibrationResult calibration_result{};
+            calibration_result.struct_size = sizeof(calibration_result);
+            const auto recognition_begin = std::chrono::steady_clock::now();
+            result.calibration_status = calibration.check(
+                frame, calibration_request, calibration_result, &error);
             result.recognition_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                recognition_end - capture_end).count();
-
-            const auto detect_begin = std::chrono::steady_clock::now();
-            result.active = recognizer.detect_active_piece(
-                frame, observed, request_copy->settled_board,
-                request_copy->expected_piece, request_copy->hint);
-            if (!result.active && request_copy->fallback_piece) {
-                result.active = recognizer.detect_active_piece(
-                    frame, observed, request_copy->settled_board,
-                    *request_copy->fallback_piece, request_copy->fallback_hint);
-                result.fallback_match = result.active.has_value();
-            }
-            if (result.active) {
-                if (request_copy->rotation_attempt && request_copy->hint) {
-                    // A failed rotation attempt preserves the previous T-spin
-                    // qualifying action; only a changed orientation makes this
-                    // pulse the new last rotation.
-                    result.active->last_action_rotation =
-                        request_copy->hint->last_action_rotation ||
-                        result.active->rotation != request_copy->hint->rotation;
-                } else {
-                    result.active->last_action_rotation = request_copy->last_action_rotation;
+                std::chrono::steady_clock::now() - recognition_begin).count();
+            if (result.calibration_status < 0) {
+                result.error = error.empty() ? "Calibration.dll verification failed." : error;
+                result.calibration_status = 2;
+            } else {
+                std::copy(calibration_result.observed_rows,
+                          calibration_result.observed_rows + kBoardHeight,
+                          result.observed_board.rows.begin());
+                result.lock_found = calibration_result.lock_found != 0u;
+                result.fallback_match = calibration_result.fallback_match != 0u;
+                result.board_match = calibration_result.board_match != 0u;
+                result.missing_cells = calibration_result.missing_cells;
+                result.added_cells = calibration_result.added_cells;
+                if (calibration_result.active_valid) {
+                    result.active = PieceState{
+                        static_cast<Piece>(calibration_result.active_piece),
+                        calibration_result.active_rotation,
+                        calibration_result.active_x,
+                        calibration_result.active_y,
+                        calibration_result.active_last_action_rotation != 0u};
+                    if (request_copy->rotation_attempt && request_copy->hint) {
+                        result.active->last_action_rotation =
+                            request_copy->hint->last_action_rotation ||
+                            result.active->rotation != request_copy->hint->rotation;
+                    }
+                }
+                if (result.lock_found) {
+                    std::copy(calibration_result.actual_settled_rows,
+                              calibration_result.actual_settled_rows + kBoardHeight,
+                              result.actual_settled.rows.begin());
                 }
             }
 
-            if (result.active && request_copy->resolve_lock && !result.fallback_match) {
-                result.actual_settled = observed;
-                for (const auto local : shape(result.active->piece, result.active->rotation)) {
-                    const int x = result.active->x + local.x;
-                    const int y = result.active->y + local.y;
-                    if (x >= 0 && x < kBoardWidth && y >= kHiddenRows && y < kBoardHeight)
-                        result.actual_settled.rows[static_cast<std::size_t>(y)] &=
-                            static_cast<std::uint16_t>(~(1u << x));
-                }
-            }
-
-            const auto detect_end = std::chrono::steady_clock::now();
-            result.recognition_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                detect_end - detect_begin).count();
-
-            if (result.active && request_copy->target && !request_copy->resolve_lock && !result.fallback_match) {
+            if (result.active && request_copy->target &&
+                !request_copy->resolve_lock && !result.fallback_match) {
                 const auto route_begin = std::chrono::steady_clock::now();
                 result.route = harddrop_route(request_copy->settled_board,
                     request_copy->expected_piece, *result.active, *request_copy->target);
@@ -297,7 +353,7 @@ void AsyncVisionLane::run() {
         }
 
         cv_.notify_all();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_until(next_capture);
     }
 }
 

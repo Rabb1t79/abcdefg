@@ -52,6 +52,9 @@ struct VisionRequest {
     std::optional<PieceState> hint;
     std::optional<Piece> fallback_piece;
     std::optional<PieceState> fallback_hint;
+    std::optional<Board> fallback_settled_board;
+    Action expected_action{Action::Left};
+    std::optional<PieceState> expected_state;
     bool last_action_rotation{false};
     bool rotation_attempt{false};
     std::optional<Placement> target;
@@ -66,6 +69,11 @@ struct VisionResult {
     Board actual_settled{};
     std::optional<PieceState> active;
     bool fallback_match{false};
+    int calibration_status{2}; // 1=verified, 0=mismatch, 2=not localizable yet
+    bool lock_found{false};
+    bool board_match{false};
+    int missing_cells{0};
+    int added_cells{0};
     std::optional<std::vector<Action>> route;
     bool route_computed{false};
     std::int64_t capture_us{};
