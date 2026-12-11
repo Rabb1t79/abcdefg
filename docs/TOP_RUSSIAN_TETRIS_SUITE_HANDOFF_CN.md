@@ -134,3 +134,16 @@
 - 当前会话已生成 `/mnt/data/TOP_Official_AI_Takeover_Diagnostic_Patch.zip`（含更新 EXE、Inspector、README_CN.md 和 SHA256SUMS.txt），ZIP SHA-256 `4a2193e7762fc7cb05bbe0576fa7c9eecb77695b2bace09b5c272a87fe20dcb6`。
 
 下一步：用户替换 OfficialAI 目录中的 `TOP_Official_AI_Takeover.exe`，重扫一次。若 `Marathon 完整 AI 绑定=0`，请用户把新诊断日志（阶段、actual、expected、state/context/AI 地址）贴回；根据实际失败字段再修正对象偏移或验证假设，不得跳过验证直接写 gate。若显示完整绑定=1，则检查许可复选框、候选选择、按钮点击及确认弹窗。
+
+
+## 2026-12-11 — AI 高度字段 40 的诊断与修正
+
+用户使用诊断版扫描得到：Marathon 状态骨架 1 个；完整 AI 绑定 0；阶段 9 的 `AI +0xE0` 读取成功，实际值 `0x28`（40），旧程序期望 `0x14`（20）；阶段 6 的 AI 虚表、阶段 7 的 AI Context 绑定、阶段 8 的 AI 宽度校验均已通过。此前把 AI 内部高度字段固定为 20 的假设过窄。
+
+已更新 `TOP_Official_AI_Takeover/src/main.cpp`：
+- AI 内部高度字段 `+0xE0` 允许 20 或 40；日志保留实际值与双候选期望值。
+- AI 所属 Context Geometry 仍必须严格为 10×20（宽度 10、高度 20），未放宽。
+- gate `+0x80` 检查、用户许可复选框、候选选择、二次校验、手动确认及停止恢复逻辑不变。
+- 若 40 是正确的 AI 内部高度字段，扫描将继续检查 Geometry 和 gate；只有全部通过才会开放启用。若后续检查失败，应根据新阶段继续定位，不得绕过。
+
+代码提交：`c8229d6deac30e9889bea6e57e8d1e8909472779`。该修改并不宣称 40 的语义已由静态 Dump 证明；它把用户实测的 40 纳入候选，并用独立 10×20 Geometry 进行交叉约束。CI 成功仅证明构建通过，实际启用及玩法仍需用户在获准的本地/私人 Marathon 中验证。
