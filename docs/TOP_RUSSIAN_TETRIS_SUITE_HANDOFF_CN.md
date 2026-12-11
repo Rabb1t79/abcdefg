@@ -108,3 +108,29 @@
 - 仍未做用户 Windows 10 / TO-P 客户端实机整局验证；不要将 PE/CI 通过表述为游戏内行为已验收。
 
 首次使用从 ZIP 解压整个 `TOP_Russian_Tetris_Suite` 文件夹，然后运行根目录 `TOP_Russian_Tetris_Suite.exe`。不要把子目录内程序单独移动。
+
+
+## 2026-12-11 — Marathon 识别但未开放启用的诊断更新
+
+用户报告扫描输出：
+`识别到 1 个状态实例；读取约 872048–885012 KiB，AI 虚表命中 1。Premium=0 Marathon=1 VSMode=0 Multi=0`，但界面没有启用。
+
+代码确认原因不一定是“识别失败”，旧版日志把两个不同层级的计数放在一起：
+- `Marathon=1` 计数的是完整 `CGameStateMarathon` 虚表骨架。
+- `AI 虚表命中 1` 是全进程只读扫描中出现过一次 `CTetrisLuaAI` vtable 值，不证明该 AI 指针已绑定在 Marathon 对象的 `+0x70`。
+- 启用按钮只在 `Candidate.aiReady==true` 时开放；该值必须通过对象 `+0x54` Context、`+0x70` AI 指针、AI vtable、AI `+0x114` Context 一致、AI 10×20 尺寸、Context Geometry 10×20，以及 state `+0x80` gate 的严格检查后才置真。
+- 扫描本身是只读的，不会自动启用。用户仍需勾选许可确认、选择候选、点击“启用官方 AI”并确认弹窗。
+
+已修改：
+- `TOP_Official_AI_Takeover/src/main.cpp`：保留严格启用门槛；增加首次失败阶段、读取值、期望值、state/context/AI 地址输出；扫描摘要增加 `Marathon 完整 AI 绑定=N`。
+- `.github/workflows/top-official-ai-diagnostic.yml`：新增专用 Win32 诊断构建，不必等待 Tesseract 视觉端。
+- `TOP_Official_AI_Takeover/README_先看这里.md`：解释状态扫描和完整 AI 绑定的区别。
+
+诊断版 CI：
+- Run `48736968957`：成功。
+- Artifact `16496953638`：`TOP-Official-AI-Takeover-Diagnostic-Win32`。
+- 新 EXE SHA-256：`2fb675f6b8e37f103625012dcd90586fe640f85030422ea6f0f4964069a0c1c6`。
+- EXE 与 Inspector 均确认为 PE x86。
+- 当前会话已生成 `/mnt/data/TOP_Official_AI_Takeover_Diagnostic_Patch.zip`（含更新 EXE、Inspector、README_CN.md 和 SHA256SUMS.txt），ZIP SHA-256 `4a2193e7762fc7cb05bbe0576fa7c9eecb77695b2bace09b5c272a87fe20dcb6`。
+
+下一步：用户替换 OfficialAI 目录中的 `TOP_Official_AI_Takeover.exe`，重扫一次。若 `Marathon 完整 AI 绑定=0`，请用户把新诊断日志（阶段、actual、expected、state/context/AI 地址）贴回；根据实际失败字段再修正对象偏移或验证假设，不得跳过验证直接写 gate。若显示完整绑定=1，则检查许可复选框、候选选择、按钮点击及确认弹窗。
