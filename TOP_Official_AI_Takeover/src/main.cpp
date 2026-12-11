@@ -476,9 +476,7 @@ void DumpReverseReferences(HANDLE file,HANDLE process,const std::vector<std::pai
         WriteUtf8Line(file,line.str());
         for(uint32_t location:ref.locations){
             std::wstringstream item;
-            item<<L"  ref @"<<Hex(location)<<L" (+"<<Hex(location-ref.value)<<L")";
-            // The final parenthesized value is deliberately omitted from interpretation:
-            // only the reference location and exact target are evidence.
+            item<<L"  ref @"<<Hex(location)<<L" -> "<<Hex(ref.value);
             WriteUtf8Line(file,item.str());
         }
     }
