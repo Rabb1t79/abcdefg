@@ -193,6 +193,10 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
     }
     return true;
 }
+bool Revalidate(const Candidate& c){
+    Candidate q{};ScanStats stats{};
+    return gProcess&&Validate(gProcess,gBase,c.object,q,stats)&&q.context==c.context&&q.ai==c.ai;
+}
 void Buttons(){if(gStart)EnableWindow(gStart,!gActiveValid&&!gCandidates.empty());if(gStop)EnableWindow(gStop,gActiveValid);}
 void Stop(const wchar_t* why){
     if(!gActiveValid||!gProcess)return;
