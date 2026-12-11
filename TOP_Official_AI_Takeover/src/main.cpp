@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <ctime>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -39,11 +40,11 @@ constexpr std::array<ModeProfile,4> kModes={{
     {L"Multi",   0x0053562C,0x00535608,0x005355FC,0x005355F0,0x005355E0,0x00454F10,0x00455710,true}
 }};
 constexpr uint32_t kMarathonMode = 1;
-constexpr int ID_AUTH=1001, ID_SCAN=1002, ID_LIST=1003, ID_START=1004, ID_STOP=1005, ID_LOG=1006;
+constexpr int ID_AUTH=1001, ID_SCAN=1002, ID_LIST=1003, ID_START=1004, ID_STOP=1005, ID_LOG=1006, ID_DUMP=1007;
 constexpr int HOTKEY_ID=88;
 
 struct Candidate {
-    uint32_t object{}, context{}, ai{}, gate{}, phase{};
+    uint32_t object{}, context{}, ai{}, geometry{}, gate{}, phase{};
     uint32_t modeIndex{kMarathonMode};
     bool aiReady{};
     // First failing read/compare in the strict Marathon AI binding validation.
@@ -57,9 +58,10 @@ struct ScanStats {
     std::array<uint64_t,4> modeSkeletonPass{};
 };
 struct Target { DWORD pid{}; uintptr_t base{}; DWORD size{}; };
-HWND gMain{}, gAuth{}, gList{}, gStart{}, gStop{}, gLog{};
+HWND gMain{}, gAuth{}, gList{}, gStart{}, gStop{}, gLog{}, gDump{};
 HANDLE gProcess{};
 uintptr_t gBase{};
+DWORD gPid{};
 std::vector<Candidate> gCandidates;
 Candidate gActive{};
 bool gActiveValid=false;
@@ -181,6 +183,7 @@ bool Validate(HANDLE p,uintptr_t base,uint32_t obj,Candidate& c,ScanStats& stats
     c.validationStage=10; c.validationExpected=0x10000; c.validationExpectedAlt=0;
     c.validationReadOk=Read32(p,ctx+4,geo); c.validationActual=geo;
     if(!c.validationReadOk||!Ptr(geo))return false;
+    c.geometry=geo;
     if(!check(geo+8,10,11,gw))return false;
     if(!check(geo+0xC,h,12,gh))return false;
     ++stats.geometryPass;
@@ -295,6 +298,7 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
                                     c.validationReadOk=checked.validationReadOk;
                                     c.context=checked.context;
                                     c.ai=checked.ai;
+                                    c.geometry=checked.geometry;
                                     c.gate=checked.gate;
                                 }
                             }
@@ -319,6 +323,230 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
     }
     return true;
 }
+
+std::wstring FieldLabel(uint32_t kind,uint32_t off){
+    if(kind==0){
+        if(off==0x54)return L" [Marathon Context 指针]";
+        if(off==0x70)return L" [CTetrisLuaAI 指针]";
+        if(off==0x80)return L" [AI 调度 gate]";
+    }else if(kind==1){
+        if(off==0x114)return L" [绑定 Context]";
+        if(off==0xDC)return L" [AI 宽度]";
+        if(off==0xE0)return L" [AI 内部高度]";
+        if(off==0xE4)return L" [AI 状态/阶段候选字段]";
+    }else if(kind==2){
+        if(off==0x04)return L" [Geometry 指针]";
+    }else if(kind==3){
+        if(off==0x08)return L" [Geometry 宽度]";
+        if(off==0x0C)return L" [Geometry 高度]";
+    }
+    return L"";
+}
+bool WriteUtf8Line(HANDLE file,const std::wstring& line){
+    std::wstring text=line+L"\r\n";
+    int need=WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);
+    if(need<=0)return false;
+    std::vector<char> bytes(static_cast<size_t>(need));
+    if(WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),bytes.data(),need,nullptr,nullptr)!=need)return false;
+    DWORD written=0;
+    return WriteFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr)&&written==bytes.size();
+}
+void DumpWindow(HANDLE file,HANDLE process,const wchar_t* name,uint32_t address,uint32_t size,uint32_t kind){
+    if(!WriteUtf8Line(file,L"")||!WriteUtf8Line(file,std::wstring(L"========== ")+name+L" @ "+Hex(address)+L" size="+Hex(size)+L" =========="))return;
+    if(!address){WriteUtf8Line(file,L"对象地址为空，跳过。");return;}
+    MEMORY_BASIC_INFORMATION mbi{};
+    if(VirtualQueryEx(process,reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(address)),&mbi,sizeof(mbi))){
+        std::wstringstream region;
+        region<<L"MemoryRegion base="<<Hex(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)))
+              <<L" size="<<Hex(static_cast<uint32_t>(mbi.RegionSize))
+              <<L" state="<<Hex(static_cast<uint32_t>(mbi.State))
+              <<L" type="<<Hex(static_cast<uint32_t>(mbi.Type))
+              <<L" protect="<<Hex(static_cast<uint32_t>(mbi.Protect));
+        WriteUtf8Line(file,region.str());
+    }
+    for(uint32_t off=0;off<size;off+=16){
+        std::array<uint8_t,16> row{};
+        const SIZE_T count=static_cast<SIZE_T>(std::min<uint32_t>(16,size-off));
+        if(!ReadMem(process,address+off,row.data(),count)){
+            WriteUtf8Line(file,L" +"+Hex(off)+L"  <ReadProcessMemory failed>");
+            continue;
+        }
+        std::wstringstream line;
+        line<<L" +"<<Hex(off)<<L" @"<<Hex(address+off)<<L" bytes";
+        for(SIZE_T i=0;i<count;++i)line<<L' '<<std::uppercase<<std::hex<<std::setw(2)<<std::setfill(L'0')<<static_cast<unsigned>(row[i]);
+        line<<L" | dword";
+        for(SIZE_T i=0;i+4<=count;i+=4){
+            uint32_t value=0;std::memcpy(&value,row.data()+i,4);
+            line<<L" +"<<Hex(off+static_cast<uint32_t>(i))<<L'='<<Hex(value);
+            if(Ptr(value))line<<L"(ptr?)";
+            line<<FieldLabel(kind,off+static_cast<uint32_t>(i));
+        }
+        WriteUtf8Line(file,line.str());
+    }
+}
+struct SnapshotWindow{
+    const wchar_t* name{};
+    uint32_t address{},size{},kind{};
+};
+void DumpChangedWords(HANDLE file,HANDLE process,const std::vector<SnapshotWindow>& windows){
+    constexpr unsigned samplesCount=5;
+    std::vector<std::vector<std::vector<uint8_t>>> samples(samplesCount);
+    for(auto& sample:samples)sample.resize(windows.size());
+    WriteUtf8Line(file,L"");
+    WriteUtf8Line(file,L"========== 约 1 秒运行时变化采样（间隔 200ms） ==========");
+    for(unsigned n=0;n<samplesCount;++n){
+        for(size_t i=0;i<windows.size();++i){
+            samples[n][i].resize(windows[i].size);
+            if(!windows[i].address||!ReadMem(process,windows[i].address,samples[n][i].data(),windows[i].size))
+                samples[n][i].clear();
+        }
+        if(n+1<samplesCount)Sleep(200);
+    }
+    for(size_t i=0;i<windows.size();++i){
+        WriteUtf8Line(file,std::wstring(L"-- ")+windows[i].name+L" --");
+        unsigned reported=0;
+        if(samples[0][i].empty()){
+            WriteUtf8Line(file,L"首帧读取失败；对象可能在采样期间变化或不可读。");
+            continue;
+        }
+        for(uint32_t off=0;off+4<=windows[i].size;off+=4){
+            uint32_t first=0;std::memcpy(&first,samples[0][i].data()+off,4);
+            bool changed=false;uint32_t last=first;
+            for(unsigned n=1;n<samplesCount;++n){
+                if(samples[n][i].empty())continue;
+                std::memcpy(&last,samples[n][i].data()+off,4);
+                if(last!=first)changed=true;
+            }
+            if(!changed)continue;
+            std::wstringstream line;
+            line<<L" +"<<Hex(off)<<L" first="<<Hex(first)<<L" last="<<Hex(last)<<L" samples=";
+            for(unsigned n=0;n<samplesCount;++n){
+                uint32_t value=0;
+                if(samples[n][i].empty())line<<L" unreadable";
+                else {std::memcpy(&value,samples[n][i].data()+off,4);line<<L' '<<Hex(value);}
+            }
+            WriteUtf8Line(file,line.str());
+            if(++reported>=64){WriteUtf8Line(file,L"变化字段超过 64 项，已截断。");break;}
+        }
+        if(!reported)WriteUtf8Line(file,L"本次采样窗口内未发现变化的 DWORD。");
+    }
+}
+void DumpReverseReferences(HANDLE file,HANDLE process,const std::vector<std::pair<const wchar_t*,uint32_t>>& targets){
+    WriteUtf8Line(file,L"");
+    WriteUtf8Line(file,L"========== 进程内反向指针引用扫描（只读） ==========");
+    struct RefInfo{const wchar_t* name;uint32_t value;uint64_t count{};std::vector<uint32_t> locations;};
+    std::vector<RefInfo> refs;
+    for(const auto& t:targets)if(t.second)refs.push_back({t.first,t.second,0,{}});
+    SYSTEM_INFO si{};GetSystemInfo(&si);
+    uintptr_t cur=reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    uintptr_t end=reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    constexpr SIZE_T chunk=1<<20;
+    std::vector<uint8_t> buffer(chunk);
+    uint64_t bytes=0,regions=0;
+    while(cur<end&&WaitForSingleObject(process,0)==WAIT_TIMEOUT){
+        MEMORY_BASIC_INFORMATION mbi{};
+        if(!VirtualQueryEx(process,reinterpret_cast<LPCVOID>(cur),&mbi,sizeof(mbi)))break;
+        uintptr_t rb=reinterpret_cast<uintptr_t>(mbi.BaseAddress),re=rb+mbi.RegionSize;
+        if(re<=cur)break;
+        if(ReadableProcessRegion(mbi)){
+            ++regions;
+            for(uintptr_t pos=rb;pos<re;){
+                SIZE_T ask=static_cast<SIZE_T>(std::min<uintptr_t>(chunk,re-pos)),got=0;
+                if(ReadProcessMemory(process,reinterpret_cast<LPCVOID>(pos),buffer.data(),ask,&got)&&got>=4){
+                    bytes+=got;
+                    for(SIZE_T i=0;i+4<=got;i+=4){
+                        uint32_t value=0;std::memcpy(&value,buffer.data()+i,4);
+                        for(auto& ref:refs)if(value==ref.value){
+                            ++ref.count;
+                            if(ref.locations.size()<48)ref.locations.push_back(static_cast<uint32_t>(pos+i));
+                        }
+                    }
+                }
+                pos+=ask;
+            }
+        }
+        cur=re;
+    }
+    std::wstringstream summary;
+    summary<<L"扫描区域="<<regions<<L"；读取="<<(bytes/1024)<<L" KiB";
+    WriteUtf8Line(file,summary.str());
+    for(const auto& ref:refs){
+        std::wstringstream line;
+        line<<ref.name<<L" target="<<Hex(ref.value)<<L" references="<<ref.count;
+        WriteUtf8Line(file,line.str());
+        for(uint32_t location:ref.locations){
+            std::wstringstream item;
+            item<<L"  ref @"<<Hex(location)<<L" (+"<<Hex(location-ref.value)<<L")";
+            // The final parenthesized value is deliberately omitted from interpretation:
+            // only the reference location and exact target are evidence.
+            WriteUtf8Line(file,item.str());
+        }
+    }
+}
+void DumpClicked(){
+    if(!gProcess||gCandidates.empty()){
+        Log(L"请先点击扫描并识别游戏状态，再导出运行时快照。");
+        return;
+    }
+    if(WaitForSingleObject(gProcess,0)==WAIT_OBJECT_0){
+        Log(L"TOP 客户端已经退出，无法采集内存快照。");
+        return;
+    }
+    LRESULT selected=SendMessageW(gList,LB_GETCURSEL,0,0);
+    if(selected==LB_ERR)selected=0;
+    size_t index=static_cast<size_t>(SendMessageW(gList,LB_GETITEMDATA,static_cast<WPARAM>(selected),0));
+    if(index>=gCandidates.size()){Log(L"候选状态选择无效，请重新扫描。");return;}
+    const Candidate c=gCandidates[index];
+    wchar_t modulePath[MAX_PATH]{};
+    DWORD pathLen=GetModuleFileNameW(nullptr,modulePath,MAX_PATH);
+    if(!pathLen||pathLen>=MAX_PATH){Log(L"无法确定接管器所在目录："+ErrorText());return;}
+    std::wstring folder(modulePath,pathLen);
+    size_t slash=folder.find_last_of(L"\\/");
+    if(slash==std::wstring::npos)folder=L".\\";
+    else folder.resize(slash+1);
+    SYSTEMTIME now{};GetLocalTime(&now);
+    std::wstringstream filename;
+    filename<<L"TOP_Runtime_Structure_"<<now.wYear
+            <<std::setw(2)<<std::setfill(L'0')<<now.wMonth
+            <<std::setw(2)<<now.wDay<<L"_"
+            <<std::setw(2)<<now.wHour
+            <<std::setw(2)<<now.wMinute
+            <<std::setw(2)<<now.wSecond<<L".txt";
+    const std::wstring fullPath=folder+filename.str();
+    HANDLE file=CreateFileW(fullPath.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE){Log(L"创建快照文件失败："+ErrorText());return;}
+    const auto line=[&](const std::wstring& value){return WriteUtf8Line(file,value);};
+    line(L"TOP Runtime Structure Snapshot v1");
+    line(L"目标：已核验 TO-P_CHS_05 单服客户端；本文件不包含密钥或外部内存表。");
+    line(L"PID="+std::to_wstring(gPid)+L" moduleBase="+Hex(static_cast<uint32_t>(gBase)));
+    line(L"state="+Hex(c.object)+L" context="+Hex(c.context)+L" AI="+Hex(c.ai)+L" geometry="+Hex(c.geometry));
+    line(L"validationStage="+std::to_wstring(c.validationStage)+L" aiReady="+(c.aiReady?L"true":L"false"));
+    line(L"");
+    DumpWindow(file,gProcess,L"Marathon State",c.object,0x100,0);
+    DumpWindow(file,gProcess,L"CTetrisLuaAI",c.ai,0x180,1);
+    DumpWindow(file,gProcess,L"AI Context",c.context,0x100,2);
+    DumpWindow(file,gProcess,L"Board Geometry",c.geometry,0x80,3);
+    std::vector<SnapshotWindow> windows={
+        {L"Marathon State",c.object,0x100,0},
+        {L"CTetrisLuaAI",c.ai,0x180,1},
+        {L"AI Context",c.context,0x100,2},
+        {L"Board Geometry",c.geometry,0x80,3}
+    };
+    DumpChangedWords(file,gProcess,windows);
+    DumpReverseReferences(file,gProcess,{
+        {L"Marathon State",c.object},
+        {L"AI Context",c.context},
+        {L"CTetrisLuaAI",c.ai},
+        {L"Board Geometry",c.geometry}
+    });
+    line(L"");
+    line(L"采样结束。所有记录均为只读观察；没有修改目标进程内存。");
+    FlushFileBuffers(file);
+    CloseHandle(file);
+    Log(L"运行时结构快照已保存："+fullPath);
+    Log(L"快照包含对象原始 DWORD、约 1 秒变化采样和进程内反向指针引用；未执行写入。");
+}
+
 bool Revalidate(const Candidate& c){
     if(c.modeIndex!=kMarathonMode||!c.aiReady)return false;
     Candidate q{};ScanStats stats{};
@@ -342,6 +570,7 @@ void Stop(const wchar_t* why){
 void ScanClicked(){
     if(gActiveValid){Log(L"请先停止接管再扫描。");return;}
     if(gProcess){CloseHandle(gProcess);gProcess=nullptr;}
+    gPid=0;gBase=0;
     gCandidates.clear();SendMessageW(gList,LB_RESETCONTENT,0,0);Buttons();
     Target t{};std::wstring e;
     Log(L"查找并核验 TOP 客户端……");
@@ -355,7 +584,7 @@ void ScanClicked(){
     if(!Scan(p,t.base,found,stats,e)){
         CloseHandle(p);Log(e);return;
     }
-    gProcess=p;gBase=t.base;gCandidates=std::move(found);
+    gProcess=p;gBase=t.base;gPid=t.pid;gCandidates=std::move(found);
     for(size_t i=0;i<gCandidates.size();++i){
         const auto& c=gCandidates[i];
         const auto& mode=kModes[c.modeIndex];
@@ -425,10 +654,11 @@ void CreateUi(HWND w){HFONT f=static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT
     CreateWindowW(L"BUTTON",L"扫描 TOP 并识别游戏状态",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,76,240,32,w,reinterpret_cast<HMENU>(ID_SCAN),nullptr,nullptr);gList=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|LBS_NOTIFY|WS_VSCROLL,18,118,700,118,w,reinterpret_cast<HMENU>(ID_LIST),nullptr,nullptr);
     gStart=CreateWindowW(L"BUTTON",L"启用官方 AI",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,248,150,34,w,reinterpret_cast<HMENU>(ID_START),nullptr,nullptr);gStop=CreateWindowW(L"BUTTON",L"停止并恢复原值",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,182,248,180,34,w,reinterpret_cast<HMENU>(ID_STOP),nullptr,nullptr);
     gLog=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"就绪。识别 Premium / Marathon / VSMode / Multi；只有 Marathon 已开放接管。\\r\\n",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_VSCROLL,18,294,700,220,w,reinterpret_cast<HMENU>(ID_LOG),nullptr,nullptr);
-    font(gAuth);font(gStart);font(gStop);font(gList);font(gLog);EnableWindow(gStart,FALSE);EnableWindow(gStop,FALSE);
+    gDump=CreateWindowW(L"BUTTON",L"导出运行时结构快照",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,274,76,200,32,w,reinterpret_cast<HMENU>(ID_DUMP),nullptr,nullptr);
+    font(gAuth);font(gStart);font(gStop);font(gDump);font(gList);font(gLog);EnableWindow(gStart,FALSE);EnableWindow(gStop,FALSE);
 }
 LRESULT CALLBACK WndProc(HWND w,UINT m,WPARAM a,LPARAM b){switch(m){case WM_CREATE:CreateUi(w);RegisterHotKey(w,HOTKEY_ID,MOD_CONTROL|MOD_NOREPEAT,VK_F12);return 0;
-case WM_COMMAND:switch(LOWORD(a)){case ID_SCAN:ScanClicked();return 0;case ID_START:StartClicked();return 0;case ID_STOP:Stop(L"用户停止");return 0;}break;
+case WM_COMMAND:switch(LOWORD(a)){case ID_SCAN:ScanClicked();return 0;case ID_DUMP:DumpClicked();return 0;case ID_START:StartClicked();return 0;case ID_STOP:Stop(L"用户停止");return 0;}break;
 case WM_HOTKEY:if(a==HOTKEY_ID)Stop(L"Ctrl+F12 紧急停止");return 0;
 case WM_CLOSE:if(gActiveValid)Stop(L"关闭工具窗口");if(gActiveValid){MessageBoxW(w,L"尚未恢复原门控值。请不要关闭 TOP，重试停止。",L"停止未完成",MB_OK|MB_ICONERROR);return 0;}DestroyWindow(w);return 0;
 case WM_DESTROY:UnregisterHotKey(w,HOTKEY_ID);if(gProcess)CloseHandle(gProcess);PostQuitMessage(0);return 0;}return DefWindowProcW(w,m,a,b);}
