@@ -95,3 +95,16 @@
 3. 若构建失败，读取对应 job logs 并修复；不要用旧 artifact 冒充新版本。
 4. 向用户提供已验证的 ZIP 下载链接和最简启动说明。
 5. 实际游戏验证只能由用户在 Windows 10 上完成；先短局监督测试，再考虑长局。
+
+
+## 最终便携包（2026-12-11）
+
+- ZIP：`/mnt/data/TOP_Russian_Tetris_Suite_Windows.zip`（当前 ChatGPT 会话已生成并验证）
+- ZIP SHA-256：`95c7378d234577e0164209463e40e91c247f5e33e6279e068a0626c4d1166610`
+- 内含启动器 x64、视觉 AI x64、TOP 官方 AI x86、离线检查器 x86、OCR 英文模型、快速使用说明、各后端技术说明和 SHA256SUMS。
+- 三个可执行程序来自 CI run `48734605505` 的成功构建产物；已检查它们的 PE 架构、Windows 导入表、ZIP 目录和所有 SHA256SUMS，均通过。
+- 整合提交 `8c99c421c4dfb16b4846f39f2ebc6f327f86dbcb` 与当前 release branch head `7d8413c7406021b8ba8c6a5e3c596e12397df88e` 的差异仅为组合 workflow 的 checkout 修复及本交接文档；程序源码无差异。
+- 另一轮带修复的 CI run `48735133922` 正在验证自动组包步骤。即使该 run 尚未结束，本会话生成的 ZIP 已从成功构建的三个独立产物手动组装并完成校验。
+- 仍未做用户 Windows 10 / TO-P 客户端实机整局验证；不要将 PE/CI 通过表述为游戏内行为已验收。
+
+首次使用从 ZIP 解压整个 `TOP_Russian_Tetris_Suite` 文件夹，然后运行根目录 `TOP_Russian_Tetris_Suite.exe`。不要把子目录内程序单独移动。
