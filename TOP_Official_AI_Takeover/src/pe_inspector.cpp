@@ -401,7 +401,8 @@ bool IsModeOrAiClass(const std::string& decorated) {
     std::string lower = n;
     std::transform(lower.begin(), lower.end(), lower.begin(),
         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return lower.find("cgamestate") != std::string::npos ||
+    return lower.find("gamestate") != std::string::npos ||
+           lower.find("statestackmachine") != std::string::npos ||
            lower.find("ctetris") != std::string::npos ||
            lower.find("initai") != std::string::npos ||
            lower.find("uinitai") != std::string::npos ||
