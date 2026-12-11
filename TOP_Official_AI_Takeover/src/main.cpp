@@ -170,8 +170,8 @@ bool Validate(HANDLE p,uintptr_t base,uint32_t obj,Candidate& c,ScanStats& stats
     if(!check(ai+kAiContextOff,ctx,7,ac))return false;
     ++stats.contextBoundPass;
     if(!check(ai+kAiWidthOff,10,8,w))return false;
-    // This AI-side field is not authoritative for the visible playfield height.
-    // Accept 20 or 40 here, then independently require Context Geometry to be 10x20 below.
+    // AI and Context Geometry represent the same internal board dimensions.
+    // Accept only the paired 10x20 or 10x40 layouts; reject mismatched dimensions.
     c.validationStage=9; c.validationExpected=20; c.validationExpectedAlt=40;
     c.validationReadOk=Read32(p,ai+kAiHeightOff,h); c.validationActual=h;
     if(!c.validationReadOk || (h!=20 && h!=40))return false;
@@ -182,7 +182,7 @@ bool Validate(HANDLE p,uintptr_t base,uint32_t obj,Candidate& c,ScanStats& stats
     c.validationReadOk=Read32(p,ctx+4,geo); c.validationActual=geo;
     if(!c.validationReadOk||!Ptr(geo))return false;
     if(!check(geo+8,10,11,gw))return false;
-    if(!check(geo+0xC,20,12,gh))return false;
+    if(!check(geo+0xC,h,12,gh))return false;
     ++stats.geometryPass;
 
     c.validationStage=13; c.validationExpected=1; c.validationExpectedAlt=0;
@@ -208,7 +208,7 @@ const wchar_t* ValidationStageName(uint32_t stage){
     case 9:return L"AI 内部高度字段 +0xE0";
     case 10:return L"Context Geometry 指针";
     case 11:return L"Geometry 宽度 +0x08";
-    case 12:return L"Geometry 高度 +0x0C";
+    case 12:return L"Geometry 高度与 AI 内部高度一致 +0x0C";
     case 13:return L"Marathon 调度门控 +0x80";
     case 14:return L"完整通过";
     default:return L"未知阶段";
