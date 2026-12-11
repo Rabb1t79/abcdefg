@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "hde/hde32.h"
 #include <commdlg.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -306,6 +307,110 @@ std::vector<uint32_t> FindCodeReferences(const Image& img, uint32_t value, size_
     return refs;
 }
 
+struct DecodedReference {
+    uint32_t instructionRva{};
+    std::string kind;
+    std::string bytes;
+};
+
+std::string FormatInstructionBytes(const Image& img, size_t off, unsigned length) {
+    std::ostringstream s;
+    s << std::hex << std::uppercase << std::setfill('0');
+    for (unsigned i = 0; i < length; ++i) {
+        if (i) s << ' ';
+        s << std::setw(2) << static_cast<unsigned>(img.bytes[off + i]);
+    }
+    return s.str();
+}
+
+// HDE32 linear-sweep candidates. The PE has no reliable x86 function-boundary
+// metadata, so this is intentionally reported as a heuristic, not proof of CFG
+// reachability. Invalid decodes advance one byte to resynchronize.
+std::vector<DecodedReference> FindDecodedCodeReferences(
+    const Image& img, uint32_t value, size_t maxRefs = 64) {
+    std::vector<DecodedReference> refs;
+    for (const auto& sec : img.sections) {
+        if ((sec.characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || sec.rawSize < 15)
+            continue;
+        const size_t begin = sec.rawOffset;
+        const size_t end = begin + sec.rawSize;
+        for (size_t off = begin; off + 15 <= end;) {
+            hde32s decoded{};
+            const unsigned length = hde32_disasm(img.bytes.data() + off, &decoded);
+            if (length == 0 || length > 15 ||
+                (decoded.flags & (F_ERROR | F_ERROR_LENGTH)) != 0) {
+                ++off;
+                continue;
+            }
+
+            const uint32_t instructionRva =
+                sec.rva + static_cast<uint32_t>(off - sec.rawOffset);
+            std::string kind;
+
+            if ((decoded.flags & F_DISP32) != 0 && decoded.disp.disp32 == value) {
+                const bool absoluteAddress =
+                    (decoded.flags & F_MODRM) != 0 &&
+                    decoded.modrm_mod == 0 &&
+                    (decoded.modrm_rm == 5 ||
+                     (decoded.modrm_rm == 4 && (decoded.flags & F_SIB) != 0 &&
+                      decoded.sib_base == 5));
+                if (absoluteAddress) {
+                    if (decoded.opcode == 0xFF && decoded.modrm_reg == 2)
+                        kind = "indirect CALL through absolute memory";
+                    else if (decoded.opcode == 0xFF && decoded.modrm_reg == 4)
+                        kind = "indirect JMP through absolute memory";
+                    else
+                        kind = "absolute memory operand";
+                } else {
+                    kind = "base-relative disp32";
+                }
+            }
+
+            if (kind.empty() && (decoded.flags & F_IMM32) != 0 &&
+                decoded.imm.imm32 == value) {
+                if (decoded.opcode >= 0xA0 && decoded.opcode <= 0xA3)
+                    kind = "absolute moffs32 memory operand";
+                else if ((decoded.flags & F_RELATIVE) != 0)
+                    kind = "relative branch displacement";
+                else
+                    kind = "imm32 constant";
+            }
+
+            if (kind.empty() && (decoded.flags & F_RELATIVE) != 0) {
+                int32_t displacement = 0;
+                if ((decoded.flags & F_IMM32) != 0)
+                    displacement = static_cast<int32_t>(decoded.imm.imm32);
+                else if ((decoded.flags & F_IMM8) != 0)
+                    displacement = static_cast<int8_t>(decoded.imm.imm8);
+                const int64_t destination =
+                    static_cast<int64_t>(img.imageBase) + instructionRva +
+                    length + displacement;
+                if (destination == static_cast<int64_t>(value)) {
+                    if (decoded.opcode == 0xE8)
+                        kind = "direct CALL rel32";
+                    else if (decoded.opcode == 0xE9 || decoded.opcode == 0xEB)
+                        kind = "direct JMP relative";
+                    else if (decoded.opcode == 0x0F &&
+                             decoded.opcode2 >= 0x80 && decoded.opcode2 <= 0x8F)
+                        kind = "conditional branch rel32";
+                    else if (decoded.opcode >= 0x70 && decoded.opcode <= 0x7F)
+                        kind = "conditional branch rel8";
+                    else
+                        kind = "relative control-flow target";
+                }
+            }
+
+            if (!kind.empty()) {
+                refs.push_back({instructionRva, std::move(kind),
+                                FormatInstructionBytes(img, off, length)});
+                if (refs.size() >= maxRefs) return refs;
+            }
+            off += length;
+        }
+    }
+    return refs;
+}
+
 std::vector<VTable> FindVTables(const Image& img, const std::vector<TypeDesc>& types) {
     std::vector<VTable> out;
     for (const auto& sec : img.sections) {
@@ -432,7 +537,8 @@ std::string BuildReport(const std::wstring& path, const Image& img) {
     out << "  TypeDescriptors recognized: " << types.size() << "\n";
     out << "  CompleteObjectLocator/vtable pairs recognized: " << tables.size() << "\n";
     out << "  Note: entries are static PE/RTTI candidates, not proof of runtime use.\n";
-    out << "  Code xrefs are immediate-value references and may include non-constructor uses.\n\n";
+    out << "  Raw code xrefs are byte-pattern hits and may occur inside another instruction or data.\n";
+    out << "  HDE32 decoded refs are linear-sweep instruction-boundary candidates; without function symbols they are not proof of reachable control flow.\n\n";
 
     std::map<uint32_t, std::vector<const VTable*>> byType;
     for (const auto& vt : tables) {
@@ -483,8 +589,16 @@ std::string BuildReport(const std::wstring& path, const Image& img) {
             const size_t refsToPrint = (std::min)(vt->codeRefs.size(), static_cast<size_t>(12));
             for (size_t i = 0; i < refsToPrint; ++i) {
                 const uint32_t ref = vt->codeRefs[i];
-                out << "    REF_RVA=" << Hex(ref) << " "
+                out << "    RAW_REF_RVA=" << Hex(ref) << " "
                     << HexWindow(img, ref) << "\n";
+            }
+            const auto decodedRefs =
+                FindDecodedCodeReferences(img, img.imageBase + vt->rva, 24);
+            out << "    HDE32_DECODED_OPERAND_CANDIDATES=" << decodedRefs.size() << "\n";
+            for (const auto& ref : decodedRefs) {
+                out << "      INSN_RVA=" << Hex(ref.instructionRva)
+                    << " KIND=" << ref.kind
+                    << " BYTES=" << ref.bytes << "\n";
             }
         }
     }
@@ -500,9 +614,15 @@ std::string BuildReport(const std::wstring& path, const Image& img) {
     }};
     for (const auto& item : managerRefs) {
         const auto refs = FindCodeReferences(img,item.second,256);
-        out << "\n" << item.first << " refs=" << refs.size() << "\n";
+        const auto decodedRefs = FindDecodedCodeReferences(img,item.second,96);
+        out << "\n" << item.first << " raw_byte_hits=" << refs.size()
+            << " HDE32_linear_sweep_candidates=" << decodedRefs.size() << "\n";
         for (uint32_t ref : refs)
-            out << "  REF_RVA=" << Hex(ref) << " " << HexWindow(img,ref) << "\n";
+            out << "  RAW_REF_RVA=" << Hex(ref) << " " << HexWindow(img,ref) << "\n";
+        for (const auto& ref : decodedRefs) {
+            out << "  DECODED_INSN_RVA=" << Hex(ref.instructionRva)
+                << " KIND=" << ref.kind << " BYTES=" << ref.bytes << "\n";
+        }
     }
 
     out << "\nAI / MODE STRING REFERENCES\n";
