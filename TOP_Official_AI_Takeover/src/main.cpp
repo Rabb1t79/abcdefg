@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -470,7 +471,11 @@ void DumpReverseReferences(HANDLE file,HANDLE process,const std::vector<std::pai
     WriteUtf8Line(file,L"========== 进程内反向指针引用扫描（只读） ==========");
     struct RefInfo{std::wstring name;uint32_t value;uint64_t count{};std::vector<uint32_t> locations;};
     std::vector<RefInfo> refs;
-    for(const auto& t:targets)if(t.second)refs.push_back({t.first,t.second,0,{}});
+    std::unordered_map<uint32_t,size_t> lookup;
+    for(const auto& t:targets)if(t.second){
+        auto [it,inserted]=lookup.emplace(t.second,refs.size());
+        if(inserted)refs.push_back({t.first,t.second,0,{}});
+    }
     SYSTEM_INFO si{};GetSystemInfo(&si);
     uintptr_t cur=reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
     uintptr_t end=reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
@@ -490,7 +495,9 @@ void DumpReverseReferences(HANDLE file,HANDLE process,const std::vector<std::pai
                     bytes+=got;
                     for(SIZE_T i=0;i+4<=got;i+=4){
                         uint32_t value=0;std::memcpy(&value,buffer.data()+i,4);
-                        for(auto& ref:refs)if(value==ref.value){
+                        const auto match=lookup.find(value);
+                        if(match!=lookup.end()){
+                            auto& ref=refs[match->second];
                             ++ref.count;
                             if(ref.locations.size()<48)ref.locations.push_back(static_cast<uint32_t>(pos+i));
                         }
