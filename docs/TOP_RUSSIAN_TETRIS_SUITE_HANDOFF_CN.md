@@ -200,3 +200,22 @@ Marathon 仍单独输出此前已知的 CTetrisLuaAI / Context / Geometry 结构
 诊断文件名：`TOP_AllModes_Runtime_Structure_YYYYMMDD_HHMMSS.txt`，保存在接管器 exe 同目录。用户只需启动接管器、扫描、点一次导出按钮，再将该 txt 上传；不需要操作内存编辑器或提供私人内存表/密钥。
 
 当前源码最后一笔代码提交：`6432d0c63e3c3e74ebb8be76ec4f0fbf1112b2be`；需要检查后续 Win32 workflow 是否通过，CI 编译通过不等于真实内存布局已验证。
+
+
+## 2026-12-11 — 共享耦合风险分析基线
+
+用户补充：官方技术人员提示该客户端属于临时改制端，内部可能存在较强耦合。四个 RTTI 模式类不代表实现独立；不能按原版架构经验拆分，也不能在未确认公共依赖前删除、改写或 Hook 共享代码。
+
+已新增分析文件：
+- `TOP_Official_AI_Takeover/docs/SHARED_COUPLING_ANALYSIS_PLAN_CN.md`
+- 提交：`e996320202d6821ebaed2251be2801a7e197fe5a`
+
+初步基线：
+- 四模式分别拥有不同 RTTI / 虚表 / Init / Update 入口，但均表现为 object +0x00、+0x04、+0x34、+0x38、+0x3C 五个子对象槽位；该布局相似性尚不足以证明相同成员语义。
+- 离线检查器已搜索公共状态管理线索：`CGameStateManage` 全局指针候选 VA `0x591D7C`、`CGameStateManage` 虚表 `0x53AA54`、`CStateStackMachine<IGameState>` 虚表 `0x53AA4C`。这些是下一步优先调查对象，不是已确认的完整调用链。
+- Marathon AI 路径目前唯一已完整记录创建、绑定和逐帧调度。
+- VSMode 附近有 `InitAIEntry` / `InitAILevelMgr` 相关 RTTI 线索，但尚未证明它在运行时走哪条 AI 路径。
+- 离线检查器当前的 `FindCodeReferences` 是原始 4 字节立即值搜索，不是 x86 反汇编；命中只能做候选，不能直接当成函数调用。
+- All-Modes Snapshot 的一级对象引用亦为候选，不可直接认定为合法 UObject/虚表；需要进一步验证区段、虚表槽和运行时生命周期。
+
+下一步按以下顺序推进：公共状态管理器 / StateStackMachine → AI 管理器与 InitAILevelMgr → 四种模式 Init/Update 的直接调用及共享字段 → 四模式运行时对象关系与活动栈顶识别 → 逐模式确认 AI 链。未完成前不进行跨模式批量写入或大规模重构。Multi 继续只读，不尝试服务器多人入口。
