@@ -379,6 +379,37 @@ std::string Hex(uint32_t v) {
     return s.str();
 }
 
+
+std::string HexWindow(const Image& img, uint32_t refRva, uint32_t before = 12, uint32_t after = 20) {
+    if (refRva < before) return "<range-underflow>";
+    const uint32_t startRva = refRva - before;
+    const size_t count = static_cast<size_t>(before) + 4u + after;
+    size_t off{};
+    if (!img.rvaToOffset(startRva, off) || !img.range(off, count)) return "<not-file-backed>";
+    std::ostringstream s;
+    s << "start=" << Hex(startRva) << " imm_offset=" << before << " bytes=";
+    for (size_t i = 0; i < count; ++i) {
+        if (i) s << ' ';
+        s << std::hex << std::uppercase << std::setw(2) << std::setfill('0')
+          << static_cast<unsigned>(img.bytes[off + i]);
+    }
+    return s.str();
+}
+
+bool IsModeOrAiClass(const std::string& decorated) {
+    const std::string n = FriendlyName(decorated);
+    std::string lower = n;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.find("cgamestate") != std::string::npos ||
+           lower.find("ctetris") != std::string::npos ||
+           lower.find("initai") != std::string::npos ||
+           lower.find("uinitai") != std::string::npos ||
+           lower.find("single replay ai") != std::string::npos ||
+           lower.find("singlereplayai") != std::string::npos ||
+           lower.find("replayai") != std::string::npos;
+}
+
 std::string BuildReport(const std::wstring& path, const Image& img) {
     const auto types = FindTypeDescriptors(img);
     const auto tables = FindVTables(img, types);
@@ -433,6 +464,27 @@ std::string BuildReport(const std::wstring& path, const Image& img) {
             for (size_t i = 0; i < (std::min)(vt->codeRefs.size(), static_cast<size_t>(24)); ++i)
                 out << " " << Hex(vt->codeRefs[i]);
             out << "\n";
+        }
+    }
+
+    out << "\nFOCUSED MODE / AI CODE WINDOWS\n";
+    out << "  Each REF is a raw immediate-value occurrence reported by the static scanner.\n";
+    out << "  Bytes show 12 bytes before the 4-byte reference and 20 bytes after it.\n";
+    out << "  This is context for disassembly, not proof that the reference is a constructor.\n";
+    for (const auto& t : types) {
+        if (!IsModeOrAiClass(t.decorated)) continue;
+        const auto it = byType.find(t.va);
+        if (it == byType.end()) continue;
+        out << "\nCLASS " << t.decorated << "\n";
+        for (const VTable* vt : it->second) {
+            out << "  VTABLE_RVA=" << Hex(vt->rva)
+                << " object_subobject_offset=" << Hex(vt->offset) << "\n";
+            const size_t refsToPrint = (std::min)(vt->codeRefs.size(), static_cast<size_t>(12));
+            for (size_t i = 0; i < refsToPrint; ++i) {
+                const uint32_t ref = vt->codeRefs[i];
+                out << "    REF_RVA=" << Hex(ref) << " "
+                    << HexWindow(img, ref) << "\n";
+            }
         }
     }
 
