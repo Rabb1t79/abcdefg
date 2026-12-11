@@ -187,3 +187,16 @@
 - 记录 PID、模块基址、对象地址与当前校验阶段；没有密钥/内存表要求。
 
 此版本的快照按钮是只读的；原有启用按钮继续在完整验证后受控写入 gate，停止时恢复原值。新版本的目标是用实机结构快照确认字段和对象关系，而不是继续猜测偏移。代码变更位于 `TOP_Official_AI_Takeover/src/main.cpp`，提交链从 `2cffa92fe3ba4481252b961d5afefc3c19dfd9f8` 至 `70d01cbcdae5813d2c3d3a5e5a7bc00da2598958`。
+
+
+## 2026-12-11 — 扩展到全部四种模式的运行时结构诊断
+
+用户明确要求 Premium、Marathon、VSMode、Multi 均纳入分析范围。已在 `TOP_Official_AI_Takeover/src/main.cpp` 将诊断按钮升级为 **导出全部模式运行时快照**，不再依赖选中单个候选。
+
+每个被扫描识别的状态对象均采集：State 前 `0x200` 字节；遍历 State 内每个 DWORD 指针槽，只跟随满足以下约束的一级对象：目标地址位于已提交可读区域、目标首 DWORD 是当前指纹匹配客户端映像范围内的 vtable。最多 32 个一级对象、每个 `0x80` 字节。所有窗口做 5 帧、200ms 间隔的变化采样，并对已定位 State / 一级对象及 Marathon 的 AI、Context、Geometry 做反向指针引用计数。
+
+Marathon 仍单独输出此前已知的 CTetrisLuaAI / Context / Geometry 结构窗口。Premium、VSMode、Multi 不套用 Marathon 偏移，也不自动探测或写入 gate；当前阶段进行只读结构发现。Multi 只读取本进程中已存在的状态实例，不尝试进入服务器多人或绕过服务器限制。其余模式只有在独立确认自己的 AI 绑定和调度链后才评估受控写入。
+
+诊断文件名：`TOP_AllModes_Runtime_Structure_YYYYMMDD_HHMMSS.txt`，保存在接管器 exe 同目录。用户只需启动接管器、扫描、点一次导出按钮，再将该 txt 上传；不需要操作内存编辑器或提供私人内存表/密钥。
+
+当前源码最后一笔代码提交：`6432d0c63e3c3e74ebb8be76ec4f0fbf1112b2be`；需要检查后续 Win32 workflow 是否通过，CI 编译通过不等于真实内存布局已验证。
