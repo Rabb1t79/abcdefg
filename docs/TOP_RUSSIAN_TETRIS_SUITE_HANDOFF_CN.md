@@ -1,0 +1,97 @@
+# TOP 俄罗斯方块套件 — 跨对话恢复记录
+
+最后整理：2026-12-11（Asia/Tokyo）
+
+## 用户目标
+
+交付一个 Windows 可运行的统一入口，包含两条相互独立的控制后端：
+
+1. **视觉 AI**：自行读取游戏窗口画面、识别棋盘 / NEXT / Ghost / SCORE，运行学习策略或纯数学穷举策略，并执行输入。
+2. **TOP 官方 Lua AI**：在已核验的 TOP 客户端中启用游戏自带 Lua AI，只允许已获准的本地 / 私人 Marathon。
+
+两种控制后端不能同时操作游戏。统一启动器只负责选择、启动、检测互斥进程和显示状态；底层程序仍保持独立，避免 64 位与 32 位 ABI 混用。
+
+## 分支与来源
+
+- 当前整合分支：`feat/top-russian-tetris-suite-release`
+- 整合提交：`8c99c421c4dfb16b4846f39f2ebc6f327f86dbcb`
+- 整合基线：`main`，提交 `cb0b4be684c5be0aa7fe6c4a88811746e2e21670`
+- 视觉 AI 源码来源：`feat/tetris-top-reachability-20261117` 的 `tools/TetrisVisionPilot/`
+- 官方 AI 源码来源：`feat/top-official-ai-takeover` 的 `TOP_Official_AI_Takeover/`
+- 另一条模块化 Bot：`fix/topbot-lpm-lock-hold-dec10` 的 `TO-P_Bot_CPP/`，保持为独立工程，没有合并进本次用户套件；不要用它覆盖 Tetris Vision Pilot。
+- `TetrisPilotNext` 仍是独立开发 / 诊断线。它的 README 明确说明 BFS reachability 组件还未接入 live capture/input，不应误称为已集成运行后端。
+
+## 程序结构与位数
+
+- `TOP_Russian_Tetris_Suite.exe`：统一启动器，Windows x64。
+- `VisualAI/TetrisVisionPilot.exe`：视觉 AI，Windows x64。
+- `OfficialAI/TOP_Official_AI_Takeover.exe`：TOP 原生 Lua AI 接管器，Windows x86。
+- `OfficialAI/TOP_Client_Inspector.exe`：离线 PE / RTTI 检查器，Windows x86。
+- `VisualAI/tessdata/eng.traineddata`：OCR 英文模型。
+
+启动器检测以下进程并阻止多个控制器并行：
+- `TetrisVisionPilot.exe`
+- `TOP_Official_AI_Takeover.exe`
+- 旧的 `topbot_gui.exe` / `topbot_live.exe`
+
+关闭启动器不会终止子程序；用户必须先在实际后端界面停止控制。
+
+## 视觉 AI 已有功能（以源码为准）
+
+源码位于 `tools/TetrisVisionPilot/`，入口 `src/main.cpp` 由 `src/parts/*.inc` 组成。
+
+- 优先用 Windows Graphics Capture (WGC) 捕获指定 HWND；正常窗口遮挡不会把其他窗口混入捕获画面。窗口最小化或 WGC 不可用时可能无法捕获，BitBlt 回退会受遮挡影响。
+- 10×20 棋盘、当前方块和 NEXT 预览识别。
+- **Ghost 落点轮廓读取已在代码中实现**：按 Ghost 颜色提取候选形状，并要求三帧中至少两帧对形状 / 旋转 / 位置达成一致；它会参与活动方块识别交叉确认，并可用于落点列读取。这不是“未来计划”，但仍需在用户实际客户端和缩放下验证识别稳定性。
+- SCORE 先匹配游戏数字精灵模板，无法可靠匹配时回退 Tesseract；GAME OVER 由 OCR 识别。
+- 保留分数清零前最后可信成绩；检测 GAME OVER 后可自动点击 Again 重开。
+- 两种决策模式：`模拟智能（学习）` 与 `纯数学穷举`。
+- 学习模式具有规则教师生成的基础比较样本、NEXT Beam Search 和高于成绩基准时的正向更新；低分局记录但不进行反向权重惩罚。
+- 输入包含每局安全区左右点按校准；F8 紧急停止，失去前台焦点时停止输入。
+
+视觉 AI 使用前需要在 UI 中框选棋盘、NEXT、SCORE、Again 区域。移动窗口或缩放后要重新校准区域。
+
+边界：
+- 数学穷举只对当前方块及有限可见 NEXT 前缀、既定字典序目标求最优，不代表未知未来方块下整局全局最优。
+- 踢墙行为是有限实测 / 学习模型，不是已证明完整的 SRS 表。
+- 尚未实现自动 HOLD、垃圾行和所有特殊模式。
+- Windows 输入时序、实际客户端旋转 / 踢墙和长局稳定性仍需用户实机验证。
+
+## TOP 官方 AI 限制
+
+目标客户端：
+- TO-P_CHS_05
+- SHA-256：`9951c928f15f71839ce97ccdfa29cf040eb6699c8ca54f82c7b31b0561784c42`
+- PE32 / i386
+
+当前已核验：
+- Marathon：官方 `CTetrisLuaAI` 的创建、绑定和调度门控路径已通过静态分析，接管器支持严格校验后启用。
+- Multi：多人状态，接管明确阻止。
+- Premium / VSMode：只读，AI 链尚未独立确认。
+- 离线检查器仅读取所选磁盘 EXE 文件，不打开游戏进程、不读内存表、不联网、不上传客户端文件。
+
+用户已经明确：不提供独立内存表；本工程不需要那张表。只在已获准的本地 / 私人 Marathon 使用，不对 Multiplayer 开放。CI 编译成功不等于游戏内完整对局验收。
+
+## 用户环境与交付习惯
+
+- Windows 10 22H2，build 19045.2846，i7-9700。
+- 没有 VS2022 / Windows SDK；优先 GitHub Actions 构建并下载 ZIP。
+- 用户不擅长处理复杂技术细节；沟通时用清晰、具体步骤，不要要求重新复述已知背景。
+- 不要让用户上传已提交过的游戏 EXE；不要求上传受限制的内存表。
+- 不要把 CI 通过说成实机验证通过。
+
+## 构建工作流
+
+- 工作流：`.github/workflows/top-russian-tetris-suite.yml`
+- Run：`48734605505`
+- 该工作流分别构建视觉 x64、官方 AI x86、启动器 x64，之后组装一个便携 ZIP：`TOP_Russian_Tetris_Suite_Windows.zip`
+- 第一次检查时：官方 AI x86 与启动器 x64 已成功；视觉端正在安装静态 Tesseract；组合包尚未完成。
+- 恢复工作时先检查此工作流最新状态及 artifact。最终 ZIP 应检查文件结构和 PE 架构后才交付。
+
+## 下一步
+
+1. 确认视觉 AI x64 / Tesseract / OCR 数据模型构建成功。
+2. 确认 package-suite job 成功，下载并检查 ZIP 内容。
+3. 若构建失败，读取对应 job logs 并修复；不要用旧 artifact 冒充新版本。
+4. 向用户提供已验证的 ZIP 下载链接和最简启动说明。
+5. 实际游戏验证只能由用户在 Windows 10 上完成；先短局监督测试，再考虑长局。
