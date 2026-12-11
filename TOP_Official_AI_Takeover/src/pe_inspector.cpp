@@ -380,7 +380,7 @@ std::string Hex(uint32_t v) {
 }
 
 
-std::string HexWindow(const Image& img, uint32_t refRva, uint32_t before = 12, uint32_t after = 20) {
+std::string HexWindow(const Image& img, uint32_t refRva, uint32_t before = 48, uint32_t after = 128) {
     if (refRva < before) return "<range-underflow>";
     const uint32_t startRva = refRva - before;
     const size_t count = static_cast<size_t>(before) + 4u + after;
@@ -470,7 +470,7 @@ std::string BuildReport(const std::wstring& path, const Image& img) {
 
     out << "\nFOCUSED MODE / AI CODE WINDOWS\n";
     out << "  Each REF is a raw immediate-value occurrence reported by the static scanner.\n";
-    out << "  Bytes show 12 bytes before the 4-byte reference and 20 bytes after it.\n";
+    out << "  Bytes show 48 bytes before the 4-byte reference and 128 bytes after it.\n";
     out << "  This is context for disassembly, not proof that the reference is a constructor.\n";
     for (const auto& t : types) {
         if (!IsModeOrAiClass(t.decorated)) continue;
@@ -487,6 +487,22 @@ std::string BuildReport(const std::wstring& path, const Image& img) {
                     << HexWindow(img, ref) << "\n";
             }
         }
+    }
+
+    out << "\nFOCUSED STATE MANAGER / STACK REFERENCES\n";
+    out << "  These are immediate-value references in executable PE sections.\n";
+    out << "  Windows show 48 bytes before and 128 bytes after each reference.\n";
+    out << "  This is static disassembly context; data structures and active stack entries still need confirmation.\n";
+    const std::array<std::pair<const char*,uint32_t>,3> managerRefs={{
+        {"CGameStateManage global pointer (VA 0x00591D7C)",0x00591D7C},
+        {"CGameStateManage vtable (VA 0x0053AA54)",0x0053AA54},
+        {"CStateStackMachine<IGameState> vtable (VA 0x0053AA4C)",0x0053AA4C}
+    }};
+    for (const auto& item : managerRefs) {
+        const auto refs = FindCodeReferences(img,item.second,256);
+        out << "\n" << item.first << " refs=" << refs.size() << "\n";
+        for (uint32_t ref : refs)
+            out << "  REF_RVA=" << Hex(ref) << " " << HexWindow(img,ref) << "\n";
     }
 
     out << "\nAI / MODE STRING REFERENCES\n";
