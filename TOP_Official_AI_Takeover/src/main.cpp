@@ -386,9 +386,42 @@ void DumpWindow(HANDLE file,HANDLE process,const wchar_t* name,uint32_t address,
     }
 }
 struct SnapshotWindow{
-    const wchar_t* name{};
+    std::wstring name;
     uint32_t address{},size{},kind{};
 };
+struct ReferencedObject {
+    uint32_t offset{}, address{}, vtable{};
+};
+
+bool ReadableTargetRegion(HANDLE process,uint32_t address){
+    if(!Ptr(address))return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if(!VirtualQueryEx(process,reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(address)),&mbi,sizeof(mbi)))return false;
+    if(mbi.State!=MEM_COMMIT||(mbi.Protect&PAGE_GUARD)||(mbi.Protect&PAGE_NOACCESS))return false;
+    const DWORD protection=mbi.Protect&0xFF;
+    return protection==PAGE_READONLY||protection==PAGE_READWRITE||protection==PAGE_WRITECOPY||
+           protection==PAGE_EXECUTE_READ||protection==PAGE_EXECUTE_READWRITE||protection==PAGE_EXECUTE_WRITECOPY;
+}
+std::vector<ReferencedObject> CollectReferencedObjects(HANDLE process,uint32_t state,uintptr_t moduleBase){
+    std::vector<ReferencedObject> found;
+    constexpr uint32_t scanSize=0x200;
+    const uint32_t imageBegin=static_cast<uint32_t>(moduleBase);
+    const uint32_t imageEnd=static_cast<uint32_t>(moduleBase+kImageSize);
+    for(uint32_t off=0;off+4<=scanSize;off+=4){
+        uint32_t target=0;
+        if(!Read32(process,state+off,target)||!ReadableTargetRegion(process,target))continue;
+        if(target==state)continue;
+        uint32_t first=0;
+        if(!Read32(process,target,first))continue;
+        // Follow only pointers whose target begins with a vtable inside this exact client image.
+        // This avoids dumping arbitrary strings, buffers, network state, or unrelated heap data.
+        if(first<imageBegin||first>=imageEnd)continue;
+        if(std::none_of(found.begin(),found.end(),[&](const ReferencedObject& x){return x.address==target;}))
+            found.push_back({off,target,first});
+        if(found.size()>=32)break;
+    }
+    return found;
+}
 void DumpChangedWords(HANDLE file,HANDLE process,const std::vector<SnapshotWindow>& windows){
     constexpr unsigned samplesCount=5;
     std::vector<std::vector<std::vector<uint8_t>>> samples(samplesCount);
@@ -432,7 +465,7 @@ void DumpChangedWords(HANDLE file,HANDLE process,const std::vector<SnapshotWindo
         if(!reported)WriteUtf8Line(file,L"本次采样窗口内未发现变化的 DWORD。");
     }
 }
-void DumpReverseReferences(HANDLE file,HANDLE process,const std::vector<std::pair<const wchar_t*,uint32_t>>& targets){
+void DumpReverseReferences(HANDLE file,HANDLE process,const std::vector<std::pair<std::wstring,uint32_t>>& targets){
     WriteUtf8Line(file,L"");
     WriteUtf8Line(file,L"========== 进程内反向指针引用扫描（只读） ==========");
     struct RefInfo{const wchar_t* name;uint32_t value;uint64_t count{};std::vector<uint32_t> locations;};
@@ -491,11 +524,6 @@ void DumpClicked(){
         Log(L"TOP 客户端已经退出，无法采集内存快照。");
         return;
     }
-    LRESULT selected=SendMessageW(gList,LB_GETCURSEL,0,0);
-    if(selected==LB_ERR)selected=0;
-    size_t index=static_cast<size_t>(SendMessageW(gList,LB_GETITEMDATA,static_cast<WPARAM>(selected),0));
-    if(index>=gCandidates.size()){Log(L"候选状态选择无效，请重新扫描。");return;}
-    const Candidate c=gCandidates[index];
     wchar_t modulePath[MAX_PATH]{};
     DWORD pathLen=GetModuleFileNameW(nullptr,modulePath,MAX_PATH);
     if(!pathLen||pathLen>=MAX_PATH){Log(L"无法确定接管器所在目录："+ErrorText());return;}
@@ -505,7 +533,7 @@ void DumpClicked(){
     else folder.resize(slash+1);
     SYSTEMTIME now{};GetLocalTime(&now);
     std::wstringstream filename;
-    filename<<L"TOP_Runtime_Structure_"<<now.wYear
+    filename<<L"TOP_AllModes_Runtime_Structure_"<<now.wYear
             <<std::setw(2)<<std::setfill(L'0')<<now.wMonth
             <<std::setw(2)<<now.wDay<<L"_"
             <<std::setw(2)<<now.wHour
@@ -515,37 +543,89 @@ void DumpClicked(){
     HANDLE file=CreateFileW(fullPath.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE){Log(L"创建快照文件失败："+ErrorText());return;}
     const auto line=[&](const std::wstring& value){return WriteUtf8Line(file,value);};
-    line(L"TOP Runtime Structure Snapshot v1");
-    line(L"目标：已核验 TO-P_CHS_05 单服客户端；本文件不包含密钥或外部内存表。");
+    line(L"TOP All-Modes Runtime Structure Snapshot v2");
+    line(L"目标：已核验 TO-P_CHS_05 单服专用客户端。只读采样；不包含密钥或外部内存表。");
     line(L"PID="+std::to_wstring(gPid)+L" moduleBase="+Hex(static_cast<uint32_t>(gBase)));
-    line(L"state="+Hex(c.object)+L" context="+Hex(c.context)+L" AI="+Hex(c.ai)+L" geometry="+Hex(c.geometry));
-    line(L"validationStage="+std::to_wstring(c.validationStage)+L" aiReady="+(c.aiReady?L"true":L"false"));
+    line(L"识别到状态实例数="+std::to_wstring(gCandidates.size()));
+    line(L"范围：Premium / Marathon / VSMode / Multi 的所有已识别状态对象；不会尝试进入或解锁任何服务器模式。");
     line(L"");
-    DumpWindow(file,gProcess,L"Marathon State",c.object,0x100,0);
-    DumpWindow(file,gProcess,L"CTetrisLuaAI",c.ai,0x180,1);
-    DumpWindow(file,gProcess,L"AI Context",c.context,0x100,2);
-    DumpWindow(file,gProcess,L"Board Geometry",c.geometry,0x80,3);
-    std::vector<SnapshotWindow> windows={
-        {L"Marathon State",c.object,0x100,0},
-        {L"CTetrisLuaAI",c.ai,0x180,1},
-        {L"AI Context",c.context,0x100,2},
-        {L"Board Geometry",c.geometry,0x80,3}
-    };
-    DumpChangedWords(file,gProcess,windows);
-    DumpReverseReferences(file,gProcess,{
-        {L"Marathon State",c.object},
-        {L"AI Context",c.context},
-        {L"CTetrisLuaAI",c.ai},
-        {L"Board Geometry",c.geometry}
-    });
+
+    std::vector<SnapshotWindow> sampleWindows;
+    std::vector<std::pair<std::wstring,uint32_t>> reverseTargets;
+    std::vector<uint32_t> dumpedAddresses;
+    for(size_t index=0;index<gCandidates.size();++index){
+        const Candidate& c=gCandidates[index];
+        if(c.modeIndex>=kModes.size())continue;
+        const std::wstring modeName=kModes[c.modeIndex].name;
+        std::wstringstream head;
+        head<<L"================ MODE "<<modeName<<L" candidate "<<(index+1)
+            <<L" state="<<Hex(c.object)<<L" ================";
+        line(L"");line(head.str());
+        line(L"validationStage="+std::to_wstring(c.validationStage)+
+             L" aiReady="+(c.aiReady?L"true":L"false")+
+             L" state="+Hex(c.object)+L" context="+Hex(c.context)+
+             L" AI="+Hex(c.ai)+L" geometry="+Hex(c.geometry)+
+             L" gate="+Hex(c.gate));
+        DumpWindow(file,gProcess,(modeName+L" State").c_str(),c.object,0x200,0);
+        if(c.object){
+            sampleWindows.push_back({modeName+L" State",c.object,0x200,0});
+            reverseTargets.push_back({modeName+L" State",c.object});
+            dumpedAddresses.push_back(c.object);
+        }
+
+        // Generic first-level object discovery is applied to every mode.
+        // Only follow values that point to committed readable memory whose first DWORD
+        // is a vtable inside this exact, fingerprint-matched client image.
+        const auto references=CollectReferencedObjects(gProcess,c.object,gBase);
+        line(L"--- State 内部对象引用（只跟随指向本客户端虚表的对象指针） ---");
+        if(references.empty())line(L"未发现可确认的一级 UObject 虚表引用；原始字段仍完整保存在 State 窗口。");
+        unsigned refIndex=0;
+        for(const auto& ref:references){
+            std::wstringstream item;
+            item<<L"State+"<<Hex(ref.offset)<<L" -> object="<<Hex(ref.address)
+                <<L" vtable="<<Hex(ref.vtable);
+            line(item.str());
+            if(std::find(dumpedAddresses.begin(),dumpedAddresses.end(),ref.address)!=dumpedAddresses.end())continue;
+            const std::wstring objectName=modeName+L" Ref "+Hex(ref.offset);
+            DumpWindow(file,gProcess,objectName.c_str(),ref.address,0x80,4);
+            sampleWindows.push_back({objectName,ref.address,0x80,4});
+            reverseTargets.push_back({objectName,ref.address});
+            dumpedAddresses.push_back(ref.address);
+            if(++refIndex>=32)break;
+        }
+
+        // Marathon has a separately verified native AI chain. Keep its known
+        // structures explicit while the other modes remain discovery-only.
+        if(c.modeIndex==kMarathonMode){
+            line(L"--- Marathon 已知 Lua AI / Context / Geometry 链 ---");
+            DumpWindow(file,gProcess,L"Marathon CTetrisLuaAI",c.ai,0x180,1);
+            DumpWindow(file,gProcess,L"Marathon AI Context",c.context,0x100,2);
+            DumpWindow(file,gProcess,L"Marathon Board Geometry",c.geometry,0x80,3);
+            const std::array<SnapshotWindow,3> known={{
+                {L"Marathon CTetrisLuaAI",c.ai,0x180,1},
+                {L"Marathon AI Context",c.context,0x100,2},
+                {L"Marathon Board Geometry",c.geometry,0x80,3}
+            }};
+            for(const auto& w:known){
+                if(!w.address)continue;
+                if(std::find(dumpedAddresses.begin(),dumpedAddresses.end(),w.address)!=dumpedAddresses.end())continue;
+                sampleWindows.push_back(w);
+                reverseTargets.push_back({w.name,w.address});
+                dumpedAddresses.push_back(w.address);
+            }
+        }
+    }
+
+    DumpChangedWords(file,gProcess,sampleWindows);
+    DumpReverseReferences(file,gProcess,reverseTargets);
     line(L"");
-    line(L"采样结束。所有记录均为只读观察；没有修改目标进程内存。");
+    line(L"采样结束。所有模式均已纳入只读结构检查；没有修改目标进程内存。");
+    line(L"Multi 仅采集当前已存在的状态对象，不执行服务器进入、权限修改或联网路径探测。");
     FlushFileBuffers(file);
     CloseHandle(file);
-    Log(L"运行时结构快照已保存："+fullPath);
-    Log(L"快照包含对象原始 DWORD、约 1 秒变化采样和进程内反向指针引用；未执行写入。");
+    Log(L"四种模式的运行时结构快照已保存："+fullPath);
+    Log(L"已覆盖所有识别到的状态对象，并导出一级 UObject 引用、约 1 秒变化采样及反向指针引用；未执行写入。");
 }
-
 bool Revalidate(const Candidate& c){
     if(c.modeIndex!=kMarathonMode||!c.aiReady)return false;
     Candidate q{};ScanStats stats{};
@@ -653,7 +733,7 @@ void CreateUi(HWND w){HFONT f=static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT
     CreateWindowW(L"BUTTON",L"扫描 TOP 并识别游戏状态",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,76,240,32,w,reinterpret_cast<HMENU>(ID_SCAN),nullptr,nullptr);gList=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|LBS_NOTIFY|WS_VSCROLL,18,118,700,118,w,reinterpret_cast<HMENU>(ID_LIST),nullptr,nullptr);
     gStart=CreateWindowW(L"BUTTON",L"启用官方 AI",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,248,150,34,w,reinterpret_cast<HMENU>(ID_START),nullptr,nullptr);gStop=CreateWindowW(L"BUTTON",L"停止并恢复原值",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,182,248,180,34,w,reinterpret_cast<HMENU>(ID_STOP),nullptr,nullptr);
     gLog=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"就绪。识别 Premium / Marathon / VSMode / Multi；只有 Marathon 已开放接管。\\r\\n",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_VSCROLL,18,294,700,220,w,reinterpret_cast<HMENU>(ID_LOG),nullptr,nullptr);
-    gDump=CreateWindowW(L"BUTTON",L"导出运行时结构快照",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,274,76,200,32,w,reinterpret_cast<HMENU>(ID_DUMP),nullptr,nullptr);
+    gDump=CreateWindowW(L"BUTTON",L"导出全部模式运行时快照",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,274,76,230,32,w,reinterpret_cast<HMENU>(ID_DUMP),nullptr,nullptr);
     font(gAuth);font(gStart);font(gStop);font(gDump);font(gList);font(gLog);EnableWindow(gStart,FALSE);EnableWindow(gStop,FALSE);
 }
 LRESULT CALLBACK WndProc(HWND w,UINT m,WPARAM a,LPARAM b){switch(m){case WM_CREATE:CreateUi(w);RegisterHotKey(w,HOTKEY_ID,MOD_CONTROL|MOD_NOREPEAT,VK_F12);return 0;
