@@ -257,9 +257,9 @@ std::vector<TypeDesc> FindTypeDescriptors(const Image& img) {
             if (!ReadCString(img, nameOff, name) || !IsDecoratedClassName(name)) continue;
             const size_t tdOff = nameOff - 8;
             uint32_t vft{};
-            if (!img.u32(tdOff, vft)) continue;
-            size_t vftOff{};
-            if (!img.vaToOffset(vft, vftOff)) continue;
+            // The type_info vftable may live in the CRT DLL rather than this PE.
+            // Validate the pointer shape, but do not require it to map inside the image.
+            if (!img.u32(tdOff, vft) || vft == 0 || (vft & 3u) != 0) continue;
             const uint32_t tdRva = sec.rva + static_cast<uint32_t>(tdOff - begin);
             const uint32_t tdVa = img.imageBase + tdRva;
             found.emplace(tdVa, TypeDesc{tdVa, std::move(name)});
