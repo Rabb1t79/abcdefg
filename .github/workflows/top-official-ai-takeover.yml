@@ -1,0 +1,57 @@
+name: TOP Official AI Takeover (Win32)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/top-official-ai-takeover
+    paths:
+      - "TOP_Official_AI_Takeover/**"
+      - ".github/workflows/top-official-ai-takeover.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-win32:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC x86 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Configure CMake (Win32)
+        shell: pwsh
+        run: cmake -S TOP_Official_AI_Takeover -B build/top-takeover -A Win32
+
+      - name: Build Release
+        shell: pwsh
+        run: cmake --build build/top-takeover --config Release --parallel
+
+      - name: Assemble portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out/package | Out-Null
+          Copy-Item build/top-takeover/Release/TOP_Official_AI_Takeover.exe out/package/
+          Copy-Item build/top-takeover/Release/TOP_Client_Inspector.exe out/package/
+          Copy-Item TOP_Official_AI_Takeover/README_先看这里.md out/package/
+          Copy-Item TOP_Official_AI_Takeover/README.md out/package/
+          Copy-Item TOP_Official_AI_Takeover/docs/REVERSE_ENGINEERING.md out/package/
+          $hash1 = (Get-FileHash out/package/TOP_Official_AI_Takeover.exe -Algorithm SHA256).Hash.ToLower()
+          $hash2 = (Get-FileHash out/package/TOP_Client_Inspector.exe -Algorithm SHA256).Hash.ToLower()
+          "SHA256  $hash1  TOP_Official_AI_Takeover.exe" | Set-Content out/package/SHA256SUMS.txt -Encoding ascii
+          "SHA256  $hash2  TOP_Client_Inspector.exe" | Add-Content out/package/SHA256SUMS.txt -Encoding ascii
+          Compress-Archive -Path out/package/* -DestinationPath TOP_Official_AI_Takeover_Win32.zip -Force
+
+      - name: Upload Windows x86 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: TOP-Official-AI-Takeover-Win32
+          path: TOP_Official_AI_Takeover_Win32.zip
+          if-no-files-found: error
+          retention-days: 30
