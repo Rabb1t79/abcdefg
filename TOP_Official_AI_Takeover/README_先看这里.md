@@ -101,3 +101,17 @@ Marathon 额外包含此前已知的 `CTetrisLuaAI`、AI Context、Board Geometr
 - 将来每次受控写入都必须限定单一对象和单一字段，先记录旧值、条件和对象身份，回读验证，并具备停止与回滚路径。
 
 完整分析顺序见仓库文档：`docs/TOP_CLIENT_SHARED_COUPLING_ANALYSIS_PLAN_CN.md`。
+
+
+## 临时改制端的共享耦合分析与 x86 指令引用提示
+
+该客户端属于临时改制版本，不能假设原版 TOP 的模块边界仍然成立。Premium、Marathon、VSMode、Multi 可能共享状态管理器、AI 管理器、Context 或调度层；四种 RTTI 类不同并不表示底层执行路径独立。
+
+离线检查器现已集成 HDE32 x86 指令解码器，用于在代码节进行线性扫描时识别地址值可能出现在哪类指令操作数中。报告把结果明确称为 **HDE32 线性扫描候选**，并与原始 4 字节字节命中分开显示：
+- 绝对内存操作数 / 绝对间接 CALL / JMP；
+- 普通 imm32 常量；
+- 相对 CALL / JMP / 条件分支目标（若目标地址匹配）。
+
+重要：PE 没有足够的 x86 函数边界信息，线性扫描遇到无效字节会逐字节重新同步。因此即使解码成功，也仍是静态候选，不等于可达调用图或运行时执行证明。不要仅凭单个命中拆分、删除或改写共享代码。
+
+HDE32 源码保留原版权及 BSD 许可证，见 `src/hde/LICENSE.txt`。四模式共享关系的分析步骤见 `docs/SHARED_COUPLING_ANALYSIS_PLAN_CN.md`。
