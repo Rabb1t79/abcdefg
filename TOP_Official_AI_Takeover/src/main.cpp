@@ -22,11 +22,37 @@ constexpr uint32_t kObjectVtable = 0x00533338, kInitVtable = 0x00533314, kSubVta
 constexpr uint32_t kUpdate = 0x00431AA0, kInit = 0x004343B0, kAiVtable = 0x00535C7C;
 constexpr uint32_t kContextOff = 0x54, kAiOff = 0x70, kGateOff = 0x80;
 constexpr uint32_t kAiContextOff = 0x114, kAiWidthOff = 0xDC, kAiHeightOff = 0xE0;
+
+struct ModeProfile {
+    const wchar_t* name;
+    uint32_t primaryVtable, initVtable, updateVtable, extra38Vtable, extra3CVtable;
+    uint32_t initFunction, updateFunction;
+    bool multiplayer;
+};
+
+// These four independent CGameState layouts were found in the user's local PE RTTI report.
+// Only Marathon has a fully verified CTetrisLuaAI binding and scheduler gate.
+constexpr std::array<ModeProfile,4> kModes={{
+    {L"Premium", 0x00532D68,0x00532D44,0x00532D38,0x00532D2C,0x00532D1C,0x0042E5C0,0x0042D090,false},
+    {L"Marathon",0x00533338,0x00533314,0x00533308,0x005332FC,0x005332EC,0x004343B0,0x00431AA0,false},
+    {L"VSMode",  0x0053378C,0x00533768,0x0053375C,0x00533750,0x00533740,0x00438260,0x00436B60,false},
+    {L"Multi",   0x0053562C,0x00535608,0x005355FC,0x005355F0,0x005355E0,0x00454F10,0x00455710,true}
+}};
+constexpr uint32_t kMarathonMode = 1;
 constexpr int ID_AUTH=1001, ID_SCAN=1002, ID_LIST=1003, ID_START=1004, ID_STOP=1005, ID_LOG=1006;
 constexpr int HOTKEY_ID=88;
 
-struct Candidate { uint32_t object{}, context{}, ai{}, gate{}, phase{}; };
-struct ScanStats { uint64_t regions{}, bytes{}, stateVtableHits{}, initVtablePass{}, secondaryVtablePass{}, contextPointerPass{}, aiPointerPass{}, aiVtablePass{}, contextBoundPass{}, dimensionsPass{}, geometryPass{}, gatePass{}, aiVtableHits{}; };
+struct Candidate {
+    uint32_t object{}, context{}, ai{}, gate{}, phase{};
+    uint32_t modeIndex{kMarathonMode};
+    bool aiReady{};
+};
+struct ScanStats {
+    uint64_t regions{}, bytes{}, stateVtableHits{}, initVtablePass{}, secondaryVtablePass{},
+        contextPointerPass{}, aiPointerPass{}, aiVtablePass{}, contextBoundPass{},
+        dimensionsPass{}, geometryPass{}, gatePass{}, aiVtableHits{};
+    std::array<uint64_t,4> modeSkeletonPass{};
+};
 struct Target { DWORD pid{}; uintptr_t base{}; DWORD size{}; };
 HWND gMain{}, gAuth{}, gList{}, gStart{}, gStop{}, gLog{};
 HANDLE gProcess{};
@@ -79,24 +105,29 @@ bool FindTarget(Target& out,std::wstring& err){
     }while(Process32NextW(snap,&pe));
     CloseHandle(snap);
     if(found.empty()){err=L"没有找到 SHA-256 匹配的 TO-P_CHS_05 tetris.exe。";return false;}
-    if(found.size()!=1){err=L"发现多个匹配实例。请关闭多余的 tetris.exe，只保留一个本地 Marathon。";return false;}
+    if(found.size()!=1){err=L"发现多个匹配客户端实例。请关闭多余的 tetris.exe，只保留一个测试端进程。";return false;}
     out=found.front();if(out.size!=kImageSize){err=L"PE 映像大小不匹配，拒绝写入。";return false;}return true;
 }
 
 bool VerifyImage(HANDLE p,uintptr_t base,std::wstring& err){
-    constexpr std::array<uint8_t,16> sig={0x53,0x8B,0x5C,0x24,0x08,0x56,0x8B,0xF1,0x8B,0x46,0x20,0x83,0x78,0x28,0x00,0x0F};
+    constexpr std::array<uint8_t,16> marathonSig={0x53,0x8B,0x5C,0x24,0x08,0x56,0x8B,0xF1,0x8B,0x46,0x20,0x83,0x78,0x28,0x00,0x0F};
     std::array<uint8_t,16> got{};
     uint32_t update=static_cast<uint32_t>(base+(kUpdate-kImageBase));
-    uint32_t init=static_cast<uint32_t>(base+(kInit-kImageBase));
-    uint32_t u=0;
-    if(!ReadMem(p,update,got.data(),got.size())||got!=sig){
+    if(!ReadMem(p,update,got.data(),got.size())||got!=marathonSig){
         err=L"Marathon 更新函数 0x431AA0 机器码不匹配，拒绝接管。";return false;
     }
-    if(!Read32(p,static_cast<uint32_t>(base+(kSubVtable-kImageBase)+4),u)||u!=update){
-        err=L"Marathon 更新虚表 0x533308+4 不匹配，拒绝接管。";return false;
-    }
-    if(!Read32(p,static_cast<uint32_t>(base+(kInitVtable-kImageBase)+0x0C),u)||u!=init){
-        err=L"Marathon 初始化虚表 0x533314+0x0C 不匹配，拒绝接管。";return false;
+    for (const auto& mode : kModes) {
+        uint32_t value=0;
+        const uint32_t expectedUpdate=static_cast<uint32_t>(base+(mode.updateFunction-kImageBase));
+        const uint32_t expectedInit=static_cast<uint32_t>(base+(mode.initFunction-kImageBase));
+        const uint32_t updateSlot=static_cast<uint32_t>(base+(mode.updateVtable-kImageBase)+4);
+        const uint32_t initSlot=static_cast<uint32_t>(base+(mode.initVtable-kImageBase)+0x0C);
+        if(!Read32(p,updateSlot,value)||value!=expectedUpdate){
+            err=std::wstring(mode.name)+L" 更新虚表入口不匹配，拒绝扫描。";return false;
+        }
+        if(!Read32(p,initSlot,value)||value!=expectedInit){
+            err=std::wstring(mode.name)+L" 初始化虚表入口不匹配，拒绝扫描。";return false;
+        }
     }
     return true;
 }
@@ -125,8 +156,18 @@ bool Validate(HANDLE p,uintptr_t base,uint32_t obj,Candidate& c,ScanStats& stats
     if(!Read32(p,obj+kGateOff,gate)||gate>1)return false;
     ++stats.gatePass;
     Read32(p,ai+0xE4,phase);
-    c={obj,ctx,ai,gate,phase};
+    c={obj,ctx,ai,gate,phase,kMarathonMode,true};
     return true;
+}
+
+bool ValidateModeSkeleton(HANDLE p,uintptr_t base,uint32_t obj,const ModeProfile& mode) {
+    auto addr=[&](uint32_t va){return static_cast<uint32_t>(base+(va-kImageBase));};
+    uint32_t primary=0,init=0,update=0,extra38=0,extra3C=0;
+    return Read32(p,obj,primary)&&primary==addr(mode.primaryVtable)&&
+           Read32(p,obj+0x04,init)&&init==addr(mode.initVtable)&&
+           Read32(p,obj+0x34,update)&&update==addr(mode.updateVtable)&&
+           Read32(p,obj+0x38,extra38)&&extra38==addr(mode.extra38Vtable)&&
+           Read32(p,obj+0x3C,extra3C)&&extra3C==addr(mode.extra3CVtable);
 }
 
 bool ReadableProcessRegion(const MEMORY_BASIC_INFORMATION& m){
@@ -144,8 +185,10 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
     uintptr_t end=reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
     constexpr SIZE_T chunk=1<<20;
     std::vector<uint8_t> buf(chunk);
-    const uint32_t stateVtable=static_cast<uint32_t>(base+(kObjectVtable-kImageBase));
     const uint32_t aiVtable=static_cast<uint32_t>(base+(kAiVtable-kImageBase));
+    std::array<uint32_t,kModes.size()> modeVtables{};
+    for(size_t m=0;m<kModes.size();++m)
+        modeVtables[m]=static_cast<uint32_t>(base+(kModes[m].primaryVtable-kImageBase));
     while(cur<end){
         MEMORY_BASIC_INFORMATION m{};
         if(!VirtualQueryEx(p,reinterpret_cast<LPCVOID>(cur),&m,sizeof(m)))break;
@@ -161,13 +204,25 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
                     for(SIZE_T i=0;i+4<=n;i+=4){
                         uint32_t x=0;std::memcpy(&x,buf.data()+i,4);
                         if(x==aiVtable)++stats.aiVtableHits;
-                        if(x!=stateVtable)continue;
-                        uintptr_t a=b+i;
-                        if(a>0x7FF00000u)continue;
-                        Candidate c{};
-                        if(Validate(p,base,static_cast<uint32_t>(a),c,stats)&&
-                           std::none_of(out.begin(),out.end(),[&](const Candidate& z){return z.object==c.object;}))
-                            out.push_back(c);
+                        for(size_t modeIndex=0;modeIndex<kModes.size();++modeIndex){
+                            if(x!=modeVtables[modeIndex])continue;
+                            uintptr_t a=b+i;
+                            if(a>0x7FF00000u)continue;
+                            const uint32_t object=static_cast<uint32_t>(a);
+                            if(!ValidateModeSkeleton(p,base,object,kModes[modeIndex]))continue;
+                            ++stats.modeSkeletonPass[modeIndex];
+                            Candidate c{};
+                            c.object=object;
+                            c.modeIndex=static_cast<uint32_t>(modeIndex);
+                            c.aiReady=false;
+                            if(modeIndex==kMarathonMode){
+                                Candidate ready{};
+                                if(Validate(p,base,object,ready,stats))c=ready;
+                            }
+                            if(std::none_of(out.begin(),out.end(),[&](const Candidate& z){
+                                return z.object==c.object && z.modeIndex==c.modeIndex;
+                            })) out.push_back(c);
+                        }
                     }
                 }
                 b+=ask;
@@ -177,27 +232,25 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
     }
     if(out.empty()){
         std::wstringstream s;
-        s<<L"没有发现已加载并绑定的官方 Marathon CTetrisLuaAI 对象。只读扫描统计：区域 "<<stats.regions
-         <<L"，读取 "<<(stats.bytes/1024)<<L" KiB，Marathon 主虚表命中 "<<stats.stateVtableHits
-         <<L"，初始化虚表验证 "<<stats.initVtablePass
-         <<L"，更新虚表验证 "<<stats.secondaryVtablePass
-         <<L"，上下文指针 "<<stats.contextPointerPass
-         <<L"，AI 指针 "<<stats.aiPointerPass
-         <<L"，AI 虚表验证 "<<stats.aiVtablePass
-         <<L"，上下文绑定 "<<stats.contextBoundPass
-         <<L"，10×20 维度 "<<stats.dimensionsPass
-         <<L"，几何验证 "<<stats.geometryPass
-         <<L"，门控验证 "<<stats.gatePass
-         <<L"，独立 AI 虚表命中 "<<stats.aiVtableHits<<L"。";
+        s<<L"没有发现四种已知 CGameState 对象的完整虚表布局。只读扫描统计：区域 "<<stats.regions
+         <<L"，读取 "<<(stats.bytes/1024)<<L" KiB，AI 虚表命中 "<<stats.aiVtableHits<<L"。";
+        for(size_t i=0;i<kModes.size();++i)
+            s<<L" "<<kModes[i].name<<L" 骨架匹配 "<<stats.modeSkeletonPass[i]<<L"。";
         err=s.str();return false;
     }
     return true;
 }
 bool Revalidate(const Candidate& c){
+    if(c.modeIndex!=kMarathonMode||!c.aiReady)return false;
     Candidate q{};ScanStats stats{};
     return gProcess&&Validate(gProcess,gBase,c.object,q,stats)&&q.context==c.context&&q.ai==c.ai;
 }
-void Buttons(){if(gStart)EnableWindow(gStart,!gActiveValid&&!gCandidates.empty());if(gStop)EnableWindow(gStop,gActiveValid);}
+void Buttons(){
+    const bool ready=std::any_of(gCandidates.begin(),gCandidates.end(),
+        [](const Candidate& c){return c.modeIndex==kMarathonMode&&c.aiReady;});
+    if(gStart)EnableWindow(gStart,!gActiveValid&&ready);
+    if(gStop)EnableWindow(gStop,gActiveValid);
+}
 void Stop(const wchar_t* why){
     if(!gActiveValid||!gProcess)return;
     if(WaitForSingleObject(gProcess,0)==WAIT_OBJECT_0){Log(L"TOP 已退出，进程状态由系统回收。停止完成。");gActiveValid=false;Buttons();return;}
@@ -217,7 +270,7 @@ void ScanClicked(){
     HANDLE p=OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ|PROCESS_VM_WRITE|PROCESS_VM_OPERATION|SYNCHRONIZE,FALSE,t.pid);
     if(!p){Log(L"打开进程失败："+ErrorText());return;}
     if(!VerifyImage(p,t.base,e)){CloseHandle(p);Log(e);return;}
-    Log(L"客户端指纹匹配。正在只读扫描 CGameStateMarathon / CTetrisLuaAI……");
+    Log(L"客户端指纹匹配。正在只读识别 Premium / Marathon / VSMode / Multi 状态对象……");
     ScanStats stats{};
     std::vector<Candidate> found;
     if(!Scan(p,t.base,found,stats,e)){
@@ -225,16 +278,28 @@ void ScanClicked(){
     }
     gProcess=p;gBase=t.base;gCandidates=std::move(found);
     for(size_t i=0;i<gCandidates.size();++i){
-        auto& c=gCandidates[i];std::wstringstream s;
-        s<<L"Marathon #"<<(i+1)<<L" | "<<Hex(c.object)<<L" | AI "<<Hex(c.ai)
-         <<L" | gate +0x80="<<c.gate<<L" | AI 阶段 "<<c.phase;
+        const auto& c=gCandidates[i];
+        const auto& mode=kModes[c.modeIndex];
+        std::wstringstream s;
+        s<<mode.name<<L" | "<<Hex(c.object)<<L" | ";
+        if(c.aiReady){
+            s<<L"官方 CTetrisLuaAI 已完整验证 | gate +0x80="<<c.gate;
+        } else if(mode.multiplayer){
+            s<<L"多人状态；按约定拒绝接管";
+        } else if(c.modeIndex==2){
+            s<<L"VS 对战状态已识别；本地/联网属性及 AI 路径待验证（只读）";
+        } else {
+            s<<L"状态已识别；官方 AI 绑定/调度路径待验证（只读）";
+        }
         LRESULT n=SendMessageW(gList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(s.str().c_str()));
         SendMessageW(gList,LB_SETITEMDATA,n,static_cast<LPARAM>(i));
     }
     if(gCandidates.size()==1)SendMessageW(gList,LB_SETCURSEL,0,0);
     std::wstringstream d;
-    d<<L"扫描找到 "<<gCandidates.size()<<L" 个完整匹配对象；读取 "<<(stats.bytes/1024)
-     <<L" KiB，独立 CTetrisLuaAI 虚表命中 "<<stats.aiVtableHits<<L"。";
+    d<<L"识别到 "<<gCandidates.size()<<L" 个状态实例；读取 "<<(stats.bytes/1024)
+     <<L" KiB，AI 虚表命中 "<<stats.aiVtableHits<<L"。";
+    for(size_t i=0;i<kModes.size();++i)
+        d<<L" "<<kModes[i].name<<L"="<<stats.modeSkeletonPass[i];
     Log(d.str());Buttons();
 }
 void StartClicked(){
@@ -248,6 +313,10 @@ void StartClicked(){
     size_t idx=static_cast<size_t>(SendMessageW(gList,LB_GETITEMDATA,static_cast<WPARAM>(sel),0));
     if(idx>=gCandidates.size())return;
     Candidate c=gCandidates[idx];
+    if(c.modeIndex!=kMarathonMode||!c.aiReady){
+        Log(std::wstring(kModes[c.modeIndex].name)+L" 已被识别，但当前仅开放完整验证过的 Marathon 官方 Lua AI；该候选保持只读。");
+        return;
+    }
     if(!Revalidate(c)){Log(L"候选对象已变化，请重新扫描。");return;}
     uint32_t old=0;
     if(!Read32(gProcess,c.object+kGateOff,old)||old!=0){
@@ -259,11 +328,11 @@ void StartClicked(){
     Log(L"官方 AI 调度门控 +0x80 已开启。紧急停止：Ctrl+F12；退出训练局前请先停止。");Buttons();
 }
 void CreateUi(HWND w){HFONT f=static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));auto font=[&](HWND h){SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(f),TRUE);};
-    CreateWindowW(L"STATIC",L"TOP 官方 AI 接管器 · 仅限已核验的 CHS_05 客户端 / 单人 Marathon",WS_CHILD|WS_VISIBLE,16,12,720,24,w,nullptr,nullptr,nullptr);
-    gAuth=CreateWindowW(L"BUTTON",L"我已获得社区许可，且只在本地/私人训练 Marathon 使用",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,18,42,700,24,w,reinterpret_cast<HMENU>(ID_AUTH),nullptr,nullptr);
-    CreateWindowW(L"BUTTON",L"扫描 TOP 并识别官方 AI",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,76,240,32,w,reinterpret_cast<HMENU>(ID_SCAN),nullptr,nullptr);gList=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|LBS_NOTIFY|WS_VSCROLL,18,118,700,118,w,reinterpret_cast<HMENU>(ID_LIST),nullptr,nullptr);
+    CreateWindowW(L"STATIC",L"TOP 官方 AI 接管器 · 自动识别四种状态；当前仅开放 Marathon",WS_CHILD|WS_VISIBLE,16,12,720,24,w,nullptr,nullptr,nullptr);
+    gAuth=CreateWindowW(L"BUTTON",L"我已获准且只在本地/私人训练 Marathon 使用 AI",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,18,42,700,24,w,reinterpret_cast<HMENU>(ID_AUTH),nullptr,nullptr);
+    CreateWindowW(L"BUTTON",L"扫描 TOP 并识别游戏状态",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,76,240,32,w,reinterpret_cast<HMENU>(ID_SCAN),nullptr,nullptr);gList=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|LBS_NOTIFY|WS_VSCROLL,18,118,700,118,w,reinterpret_cast<HMENU>(ID_LIST),nullptr,nullptr);
     gStart=CreateWindowW(L"BUTTON",L"启用官方 AI",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,248,150,34,w,reinterpret_cast<HMENU>(ID_START),nullptr,nullptr);gStop=CreateWindowW(L"BUTTON",L"停止并恢复原值",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,182,248,180,34,w,reinterpret_cast<HMENU>(ID_STOP),nullptr,nullptr);
-    gLog=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"就绪。启动 TOP 并进入本地单人 Marathon。\\r\\n",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_VSCROLL,18,294,700,220,w,reinterpret_cast<HMENU>(ID_LOG),nullptr,nullptr);
+    gLog=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"就绪。识别 Premium / Marathon / VSMode / Multi；只有 Marathon 已开放接管。\\r\\n",WS_CHILD|WS_VISIBLE|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_VSCROLL,18,294,700,220,w,reinterpret_cast<HMENU>(ID_LOG),nullptr,nullptr);
     font(gAuth);font(gStart);font(gStop);font(gList);font(gLog);EnableWindow(gStart,FALSE);EnableWindow(gStop,FALSE);
 }
 LRESULT CALLBACK WndProc(HWND w,UINT m,WPARAM a,LPARAM b){switch(m){case WM_CREATE:CreateUi(w);RegisterHotKey(w,HOTKEY_ID,MOD_CONTROL|MOD_NOREPEAT,VK_F12);return 0;
