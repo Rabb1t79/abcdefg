@@ -468,7 +468,7 @@ void DumpChangedWords(HANDLE file,HANDLE process,const std::vector<SnapshotWindo
 void DumpReverseReferences(HANDLE file,HANDLE process,const std::vector<std::pair<std::wstring,uint32_t>>& targets){
     WriteUtf8Line(file,L"");
     WriteUtf8Line(file,L"========== 进程内反向指针引用扫描（只读） ==========");
-    struct RefInfo{const wchar_t* name;uint32_t value;uint64_t count{};std::vector<uint32_t> locations;};
+    struct RefInfo{std::wstring name;uint32_t value;uint64_t count{};std::vector<uint32_t> locations;};
     std::vector<RefInfo> refs;
     for(const auto& t:targets)if(t.second)refs.push_back({t.first,t.second,0,{}});
     SYSTEM_INFO si{};GetSystemInfo(&si);
@@ -728,7 +728,7 @@ void StartClicked(){
     Log(L"官方 AI 调度门控 +0x80 已开启。紧急停止：Ctrl+F12；退出训练局前请先停止。");Buttons();
 }
 void CreateUi(HWND w){HFONT f=static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));auto font=[&](HWND h){SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(f),TRUE);};
-    CreateWindowW(L"STATIC",L"TOP 官方 AI 接管器 · 自动识别四种状态；当前仅开放 Marathon",WS_CHILD|WS_VISIBLE,16,12,720,24,w,nullptr,nullptr,nullptr);
+    CreateWindowW(L"STATIC",L"TOP 官方 AI 接管器 · 四种模式均可分析；官方 AI 启用目前仅限 Marathon",WS_CHILD|WS_VISIBLE,16,12,720,24,w,nullptr,nullptr,nullptr);
     gAuth=CreateWindowW(L"BUTTON",L"我已获准且只在本地/私人训练 Marathon 使用 AI",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,18,42,700,24,w,reinterpret_cast<HMENU>(ID_AUTH),nullptr,nullptr);
     CreateWindowW(L"BUTTON",L"扫描 TOP 并识别游戏状态",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,76,240,32,w,reinterpret_cast<HMENU>(ID_SCAN),nullptr,nullptr);gList=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|LBS_NOTIFY|WS_VSCROLL,18,118,700,118,w,reinterpret_cast<HMENU>(ID_LIST),nullptr,nullptr);
     gStart=CreateWindowW(L"BUTTON",L"启用官方 AI",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,18,248,150,34,w,reinterpret_cast<HMENU>(ID_START),nullptr,nullptr);gStop=CreateWindowW(L"BUTTON",L"停止并恢复原值",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,182,248,180,34,w,reinterpret_cast<HMENU>(ID_STOP),nullptr,nullptr);
