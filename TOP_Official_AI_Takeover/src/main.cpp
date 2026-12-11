@@ -46,6 +46,9 @@ struct Candidate {
     uint32_t object{}, context{}, ai{}, gate{}, phase{};
     uint32_t modeIndex{kMarathonMode};
     bool aiReady{};
+    // First failing read/compare in the strict Marathon AI binding validation.
+    uint32_t validationStage{}, validationActual{}, validationExpected{};
+    bool validationReadOk{};
 };
 struct ScanStats {
     uint64_t regions{}, bytes{}, stateVtableHits{}, initVtablePass{}, secondaryVtablePass{},
@@ -133,31 +136,88 @@ bool VerifyImage(HANDLE p,uintptr_t base,std::wstring& err){
 }
 bool Validate(HANDLE p,uintptr_t base,uint32_t obj,Candidate& c,ScanStats& stats){
     auto addr=[&](uint32_t va){return static_cast<uint32_t>(base+(va-kImageBase));};
+    c=Candidate{};
+    c.object=obj;
+    c.modeIndex=kMarathonMode;
+    auto check=[&](uint32_t address,uint32_t expected,uint32_t stage,uint32_t& value)->bool{
+        c.validationStage=stage;
+        c.validationExpected=expected;
+        c.validationReadOk=Read32(p,address,value);
+        c.validationActual=value;
+        return c.validationReadOk && value==expected;
+    };
     uint32_t vt=0,iv=0,sv=0,ctx=0,ai=0,gate=0,av=0,ac=0,w=0,h=0,geo=0,gw=0,gh=0,phase=0;
-    if(!Read32(p,obj,vt)||vt!=addr(kObjectVtable))return false;
+    if(!check(obj,addr(kObjectVtable),1,vt))return false;
     ++stats.stateVtableHits;
-    if(!Read32(p,obj+0x04,iv)||iv!=addr(kInitVtable))return false;
+    if(!check(obj+0x04,addr(kInitVtable),2,iv))return false;
     ++stats.initVtablePass;
-    if(!Read32(p,obj+0x34,sv)||sv!=addr(kSubVtable))return false;
+    if(!check(obj+0x34,addr(kSubVtable),3,sv))return false;
     ++stats.secondaryVtablePass;
-    if(!Read32(p,obj+kContextOff,ctx)||!Ptr(ctx))return false;
-    ++stats.contextPointerPass;
-    if(!Read32(p,obj+kAiOff,ai)||!Ptr(ai))return false;
-    ++stats.aiPointerPass;
-    if(!Read32(p,ai,av)||av!=addr(kAiVtable))return false;
+
+    c.validationStage=4; c.validationExpected=0x10000;
+    c.validationReadOk=Read32(p,obj+kContextOff,ctx); c.validationActual=ctx;
+    if(!c.validationReadOk||!Ptr(ctx))return false;
+    c.context=ctx; ++stats.contextPointerPass;
+
+    c.validationStage=5; c.validationExpected=0x10000;
+    c.validationReadOk=Read32(p,obj+kAiOff,ai); c.validationActual=ai;
+    if(!c.validationReadOk||!Ptr(ai))return false;
+    c.ai=ai; ++stats.aiPointerPass;
+
+    if(!check(ai,addr(kAiVtable),6,av))return false;
     ++stats.aiVtablePass;
-    if(!Read32(p,ai+kAiContextOff,ac)||ac!=ctx)return false;
+    if(!check(ai+kAiContextOff,ctx,7,ac))return false;
     ++stats.contextBoundPass;
-    if(!Read32(p,ai+kAiWidthOff,w)||w!=10||!Read32(p,ai+kAiHeightOff,h)||h!=20)return false;
+    if(!check(ai+kAiWidthOff,10,8,w))return false;
+    if(!check(ai+kAiHeightOff,20,9,h))return false;
     ++stats.dimensionsPass;
-    if(!Read32(p,ctx+4,geo)||!Ptr(geo))return false;
-    if(!Read32(p,geo+8,gw)||gw!=10||!Read32(p,geo+0xC,gh)||gh!=20)return false;
+
+    c.validationStage=10; c.validationExpected=0x10000;
+    c.validationReadOk=Read32(p,ctx+4,geo); c.validationActual=geo;
+    if(!c.validationReadOk||!Ptr(geo))return false;
+    if(!check(geo+8,10,11,gw))return false;
+    if(!check(geo+0xC,20,12,gh))return false;
     ++stats.geometryPass;
-    if(!Read32(p,obj+kGateOff,gate)||gate>1)return false;
+
+    c.validationStage=13; c.validationExpected=1;
+    c.validationReadOk=Read32(p,obj+kGateOff,gate); c.validationActual=gate;
+    if(!c.validationReadOk||gate>1)return false;
     ++stats.gatePass;
-    Read32(p,ai+0xE4,phase);
-    c={obj,ctx,ai,gate,phase,kMarathonMode,true};
+    c.context=ctx; c.ai=ai; c.gate=gate; c.phase=0;
+    Read32(p,ai+0xE4,phase); c.phase=phase;
+    c.aiReady=true;
+    c.validationStage=14; c.validationReadOk=true;
     return true;
+}
+const wchar_t* ValidationStageName(uint32_t stage){
+    switch(stage){
+    case 1:return L"状态主虚表";
+    case 2:return L"初始化子虚表";
+    case 3:return L"更新子虚表";
+    case 4:return L"状态 Context 指针 +0x54";
+    case 5:return L"Lua AI 指针 +0x70";
+    case 6:return L"CTetrisLuaAI 虚表";
+    case 7:return L"AI Context 绑定 +0x114";
+    case 8:return L"AI 宽度 +0xDC";
+    case 9:return L"AI 高度 +0xE0";
+    case 10:return L"Context Geometry 指针";
+    case 11:return L"Geometry 宽度 +0x08";
+    case 12:return L"Geometry 高度 +0x0C";
+    case 13:return L"Marathon 调度门控 +0x80";
+    case 14:return L"完整通过";
+    default:return L"未知阶段";
+    }
+}
+std::wstring ValidationDetail(const Candidate& c){
+    std::wstringstream s;
+    s<<L"阶段 "<<c.validationStage<<L"（"<<ValidationStageName(c.validationStage)<<L"）"
+     <<L"；读取 "<<(c.validationReadOk?L"成功":L"失败")
+     <<L"；实际值 "<<Hex(c.validationActual)
+     <<L"；期望值 "<<Hex(c.validationExpected)
+     <<L"；state="<<Hex(c.object)
+     <<L" context="<<Hex(c.context)
+     <<L" AI="<<Hex(c.ai);
+    return s.str();
 }
 
 bool ValidateModeSkeleton(HANDLE p,uintptr_t base,uint32_t obj,const ModeProfile& mode) {
@@ -216,8 +276,17 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
                             c.modeIndex=static_cast<uint32_t>(modeIndex);
                             c.aiReady=false;
                             if(modeIndex==kMarathonMode){
-                                Candidate ready{};
-                                if(Validate(p,base,object,ready,stats))c=ready;
+                                Candidate checked{};
+                                if(Validate(p,base,object,checked,stats))c=checked;
+                                else {
+                                    c.validationStage=checked.validationStage;
+                                    c.validationActual=checked.validationActual;
+                                    c.validationExpected=checked.validationExpected;
+                                    c.validationReadOk=checked.validationReadOk;
+                                    c.context=checked.context;
+                                    c.ai=checked.ai;
+                                    c.gate=checked.gate;
+                                }
                             }
                             if(std::none_of(out.begin(),out.end(),[&](const Candidate& z){
                                 return z.object==c.object && z.modeIndex==c.modeIndex;
@@ -284,6 +353,9 @@ void ScanClicked(){
         s<<mode.name<<L" | "<<Hex(c.object)<<L" | ";
         if(c.aiReady){
             s<<L"官方 CTetrisLuaAI 已完整验证 | gate +0x80="<<c.gate;
+        } else if(c.modeIndex==kMarathonMode){
+            s<<L"Marathon 状态已识别，但 AI 绑定校验未通过："<<ValidationStageName(c.validationStage)
+             <<L"；请查看下方诊断详情";
         } else if(mode.multiplayer){
             s<<L"多人状态；按约定拒绝接管";
         } else if(c.modeIndex==2){
@@ -296,11 +368,21 @@ void ScanClicked(){
     }
     if(gCandidates.size()==1)SendMessageW(gList,LB_SETCURSEL,0,0);
     std::wstringstream d;
+    const auto marathonReady=std::count_if(gCandidates.begin(),gCandidates.end(),
+        [](const Candidate& c){return c.modeIndex==kMarathonMode&&c.aiReady;});
     d<<L"识别到 "<<gCandidates.size()<<L" 个状态实例；读取 "<<(stats.bytes/1024)
-     <<L" KiB，AI 虚表命中 "<<stats.aiVtableHits<<L"。";
+     <<L" KiB，AI 虚表命中 "<<stats.aiVtableHits
+     <<L"；Marathon 完整 AI 绑定="<<marathonReady<<L"。";
     for(size_t i=0;i<kModes.size();++i)
         d<<L" "<<kModes[i].name<<L"="<<stats.modeSkeletonPass[i];
-    Log(d.str());Buttons();
+    Log(d.str());
+    for(const auto& c:gCandidates){
+        if(c.modeIndex!=kMarathonMode)continue;
+        if(c.aiReady) Log(L"Marathon 官方 AI 完整绑定通过："+ValidationDetail(c));
+        else Log(L"Marathon 仅识别到状态骨架，尚未开放启用。绑定校验失败："+ValidationDetail(c));
+        Log(L"说明：全进程“AI 虚表命中”只是找到该指针值，不等于 Marathon 的 +0x70 已绑定该 AI。");
+    }
+    Buttons();
 }
 void StartClicked(){
     if(gActiveValid)return;
