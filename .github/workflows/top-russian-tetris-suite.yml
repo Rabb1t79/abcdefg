@@ -120,6 +120,7 @@ jobs:
     needs: [build-vision-x64, build-official-x86, build-launcher-x64]
     runs-on: windows-2022
     steps:
+      - uses: actions/checkout@v4
       - name: Download visual backend
         uses: actions/download-artifact@v4
         with:
