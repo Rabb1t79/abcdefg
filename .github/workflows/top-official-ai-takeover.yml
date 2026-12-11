@@ -38,11 +38,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force out/package | Out-Null
           Copy-Item build/top-takeover/Release/TOP_Official_AI_Takeover.exe out/package/
+          Copy-Item build/top-takeover/Release/TOP_Client_Inspector.exe out/package/
           Copy-Item TOP_Official_AI_Takeover/README_先看这里.md out/package/
           Copy-Item TOP_Official_AI_Takeover/README.md out/package/
           Copy-Item TOP_Official_AI_Takeover/docs/REVERSE_ENGINEERING.md out/package/
-          $hash = (Get-FileHash out/package/TOP_Official_AI_Takeover.exe -Algorithm SHA256).Hash.ToLower()
-          "SHA256  $hash  TOP_Official_AI_Takeover.exe" | Set-Content out/package/SHA256SUMS.txt -Encoding ascii
+          $hash1 = (Get-FileHash out/package/TOP_Official_AI_Takeover.exe -Algorithm SHA256).Hash.ToLower()
+          $hash2 = (Get-FileHash out/package/TOP_Client_Inspector.exe -Algorithm SHA256).Hash.ToLower()
+          "SHA256  $hash1  TOP_Official_AI_Takeover.exe" | Set-Content out/package/SHA256SUMS.txt -Encoding ascii
+          "SHA256  $hash2  TOP_Client_Inspector.exe" | Add-Content out/package/SHA256SUMS.txt -Encoding ascii
           Compress-Archive -Path out/package/* -DestinationPath TOP_Official_AI_Takeover_Win32.zip -Force
 
       - name: Upload Windows x86 package
