@@ -47,7 +47,7 @@ struct Candidate {
     uint32_t modeIndex{kMarathonMode};
     bool aiReady{};
     // First failing read/compare in the strict Marathon AI binding validation.
-    uint32_t validationStage{}, validationActual{}, validationExpected{};
+    uint32_t validationStage{}, validationActual{}, validationExpected{}, validationExpectedAlt{}, aiHeight{};
     bool validationReadOk{};
 };
 struct ScanStats {
@@ -142,6 +142,7 @@ bool Validate(HANDLE p,uintptr_t base,uint32_t obj,Candidate& c,ScanStats& stats
     auto check=[&](uint32_t address,uint32_t expected,uint32_t stage,uint32_t& value)->bool{
         c.validationStage=stage;
         c.validationExpected=expected;
+        c.validationExpectedAlt=0;
         c.validationReadOk=Read32(p,address,value);
         c.validationActual=value;
         return c.validationReadOk && value==expected;
@@ -169,17 +170,22 @@ bool Validate(HANDLE p,uintptr_t base,uint32_t obj,Candidate& c,ScanStats& stats
     if(!check(ai+kAiContextOff,ctx,7,ac))return false;
     ++stats.contextBoundPass;
     if(!check(ai+kAiWidthOff,10,8,w))return false;
-    if(!check(ai+kAiHeightOff,20,9,h))return false;
+    // This AI-side field is not authoritative for the visible playfield height.
+    // Accept 20 or 40 here, then independently require Context Geometry to be 10x20 below.
+    c.validationStage=9; c.validationExpected=20; c.validationExpectedAlt=40;
+    c.validationReadOk=Read32(p,ai+kAiHeightOff,h); c.validationActual=h;
+    if(!c.validationReadOk || (h!=20 && h!=40))return false;
+    c.aiHeight=h;
     ++stats.dimensionsPass;
 
-    c.validationStage=10; c.validationExpected=0x10000;
+    c.validationStage=10; c.validationExpected=0x10000; c.validationExpectedAlt=0;
     c.validationReadOk=Read32(p,ctx+4,geo); c.validationActual=geo;
     if(!c.validationReadOk||!Ptr(geo))return false;
     if(!check(geo+8,10,11,gw))return false;
     if(!check(geo+0xC,20,12,gh))return false;
     ++stats.geometryPass;
 
-    c.validationStage=13; c.validationExpected=1;
+    c.validationStage=13; c.validationExpected=1; c.validationExpectedAlt=0;
     c.validationReadOk=Read32(p,obj+kGateOff,gate); c.validationActual=gate;
     if(!c.validationReadOk||gate>1)return false;
     ++stats.gatePass;
@@ -199,7 +205,7 @@ const wchar_t* ValidationStageName(uint32_t stage){
     case 6:return L"CTetrisLuaAI 虚表";
     case 7:return L"AI Context 绑定 +0x114";
     case 8:return L"AI 宽度 +0xDC";
-    case 9:return L"AI 高度 +0xE0";
+    case 9:return L"AI 内部高度字段 +0xE0";
     case 10:return L"Context Geometry 指针";
     case 11:return L"Geometry 宽度 +0x08";
     case 12:return L"Geometry 高度 +0x0C";
@@ -213,8 +219,10 @@ std::wstring ValidationDetail(const Candidate& c){
     s<<L"阶段 "<<c.validationStage<<L"（"<<ValidationStageName(c.validationStage)<<L"）"
      <<L"；读取 "<<(c.validationReadOk?L"成功":L"失败")
      <<L"；实际值 "<<Hex(c.validationActual)
-     <<L"；期望值 "<<Hex(c.validationExpected)
-     <<L"；state="<<Hex(c.object)
+     <<L"；期望值 "<<Hex(c.validationExpected);
+    if(c.validationExpectedAlt) s<<L" 或 "<<Hex(c.validationExpectedAlt);
+    if(c.aiHeight) s<<L"；AI 内部高度字段="<<c.aiHeight;
+    s<<L"；state="<<Hex(c.object)
      <<L" context="<<Hex(c.context)
      <<L" AI="<<Hex(c.ai);
     return s.str();
@@ -282,6 +290,8 @@ bool Scan(HANDLE p,uintptr_t base,std::vector<Candidate>& out,ScanStats& stats,s
                                     c.validationStage=checked.validationStage;
                                     c.validationActual=checked.validationActual;
                                     c.validationExpected=checked.validationExpected;
+                                    c.validationExpectedAlt=checked.validationExpectedAlt;
+                                    c.aiHeight=checked.aiHeight;
                                     c.validationReadOk=checked.validationReadOk;
                                     c.context=checked.context;
                                     c.ai=checked.ai;
@@ -352,7 +362,7 @@ void ScanClicked(){
         std::wstringstream s;
         s<<mode.name<<L" | "<<Hex(c.object)<<L" | ";
         if(c.aiReady){
-            s<<L"官方 CTetrisLuaAI 已完整验证 | gate +0x80="<<c.gate;
+            s<<L"官方 CTetrisLuaAI 已完整验证 | AI 内部高度字段="<<c.aiHeight<<L" | gate +0x80="<<c.gate;
         } else if(c.modeIndex==kMarathonMode){
             s<<L"Marathon 状态已识别，但 AI 绑定校验未通过："<<ValidationStageName(c.validationStage)
              <<L"；请查看下方诊断详情";
