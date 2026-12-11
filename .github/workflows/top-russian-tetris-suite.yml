@@ -1,0 +1,167 @@
+name: TOP Russian Tetris Suite (Windows x64 + x86)
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/top-russian-tetris-suite-release
+    paths:
+      - "tools/TetrisVisionPilot/**"
+      - "TOP_Official_AI_Takeover/**"
+      - "TOP_Russian_Tetris_Suite/**"
+      - ".github/workflows/top-russian-tetris-suite.yml"
+permissions:
+  contents: read
+jobs:
+  build-vision-x64:
+    name: Build visual AI (x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install static Tesseract OCR
+        shell: pwsh
+        run: |
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"
+          & $vcpkg install tesseract:x64-windows-static
+          if ($LASTEXITCODE -ne 0) { throw "Tesseract vcpkg installation failed." }
+      - name: Download English OCR model
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tools/TetrisVisionPilot/tessdata | Out-Null
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata" -OutFile "tools/TetrisVisionPilot/tessdata/eng.traineddata"
+          if (!(Test-Path tools/TetrisVisionPilot/tessdata/eng.traineddata)) { throw "eng.traineddata was not downloaded." }
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          cmake -S tools/TetrisVisionPilot -B build/tetris-vision-pilot -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          if ($LASTEXITCODE -ne 0) { throw "TetrisVisionPilot CMake configure failed." }
+          cmake --build build/tetris-vision-pilot --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "TetrisVisionPilot build failed." }
+      - name: Verify and stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "build/tetris-vision-pilot/Release/TetrisVisionPilot.exe"
+          $trained = "build/tetris-vision-pilot/Release/tessdata/eng.traineddata"
+          if (!(Test-Path $exe)) { throw "Missing TetrisVisionPilot.exe" }
+          if (!(Test-Path $trained)) { throw "Missing copied eng.traineddata" }
+          New-Item -ItemType Directory -Force out/VisualAI/tessdata | Out-Null
+          Copy-Item $exe out/VisualAI/
+          Copy-Item $trained out/VisualAI/tessdata/
+          Copy-Item tools/TetrisVisionPilot/README.md out/VisualAI/README.txt
+          Copy-Item tools/TetrisVisionPilot/LEARNING_GUIDE.md out/VisualAI/LEARNING_GUIDE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-visual-x64
+          path: out/VisualAI/**
+          if-no-files-found: error
+          retention-days: 30
+
+  build-official-x86:
+    name: Build TOP official AI backend (x86)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          cmake -S TOP_Official_AI_Takeover -B build/top-takeover -A Win32
+          if ($LASTEXITCODE -ne 0) { throw "TOP takeover CMake configure failed." }
+          cmake --build build/top-takeover --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "TOP takeover build failed." }
+      - name: Verify and stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $controller = "build/top-takeover/Release/TOP_Official_AI_Takeover.exe"
+          $inspector = "build/top-takeover/Release/TOP_Client_Inspector.exe"
+          if (!(Test-Path $controller)) { throw "Missing TOP_Official_AI_Takeover.exe" }
+          if (!(Test-Path $inspector)) { throw "Missing TOP_Client_Inspector.exe" }
+          New-Item -ItemType Directory -Force out/OfficialAI | Out-Null
+          Copy-Item $controller out/OfficialAI/
+          Copy-Item $inspector out/OfficialAI/
+          Copy-Item TOP_Official_AI_Takeover/README_先看这里.md out/OfficialAI/README_先看这里.txt
+          Copy-Item TOP_Official_AI_Takeover/docs/REVERSE_ENGINEERING.md out/OfficialAI/REVERSE_ENGINEERING.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-official-x86
+          path: out/OfficialAI/**
+          if-no-files-found: error
+          retention-days: 30
+
+  build-launcher-x64:
+    name: Build unified launcher (x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          cmake -S TOP_Russian_Tetris_Suite -B build/suite-launcher -A x64
+          if ($LASTEXITCODE -ne 0) { throw "Suite launcher CMake configure failed." }
+          cmake --build build/suite-launcher --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Suite launcher build failed." }
+      - name: Stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/Launcher | Out-Null
+          Copy-Item build/suite-launcher/Release/TOP_Russian_Tetris_Suite.exe out/Launcher/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-launcher-x64
+          path: out/Launcher/**
+          if-no-files-found: error
+          retention-days: 30
+
+  package-suite:
+    name: Assemble portable suite ZIP
+    needs: [build-vision-x64, build-official-x86, build-launcher-x64]
+    runs-on: windows-2022
+    steps:
+      - name: Download visual backend
+        uses: actions/download-artifact@v4
+        with:
+          name: suite-visual-x64
+          path: out/package/VisualAI
+      - name: Download official backend
+        uses: actions/download-artifact@v4
+        with:
+          name: suite-official-x86
+          path: out/package/OfficialAI
+      - name: Download launcher
+        uses: actions/download-artifact@v4
+        with:
+          name: suite-launcher-x64
+          path: out/package/
+      - name: Add quickstart and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item TOP_Russian_Tetris_Suite/README_使用说明.txt out/package/
+          $root = (Resolve-Path out/package).Path
+          $files = Get-ChildItem out/package -File -Recurse
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            $relative = $file.FullName.Substring($root.Length + 1)
+            "$hash  $relative"
+          }
+          $lines | Set-Content out/package/SHA256SUMS.txt -Encoding ascii
+          $required = @(
+            "out/package/TOP_Russian_Tetris_Suite.exe",
+            "out/package/VisualAI/TetrisVisionPilot.exe",
+            "out/package/VisualAI/tessdata/eng.traineddata",
+            "out/package/OfficialAI/TOP_Official_AI_Takeover.exe",
+            "out/package/OfficialAI/TOP_Client_Inspector.exe"
+          )
+          foreach ($file in $required) {
+            if (!(Test-Path $file)) { throw "Suite package is incomplete: $file" }
+          }
+          Compress-Archive -Path out/package/* -DestinationPath TOP_Russian_Tetris_Suite_Windows.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TOP-Russian-Tetris-Suite-Windows
+          path: TOP_Russian_Tetris_Suite_Windows.zip
+          if-no-files-found: error
+          retention-days: 30
